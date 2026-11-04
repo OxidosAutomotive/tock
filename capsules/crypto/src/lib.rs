@@ -10,3 +10,4 @@
 pub mod digest;
 pub mod hmac;
 pub mod public_key;
+pub mod sign;
