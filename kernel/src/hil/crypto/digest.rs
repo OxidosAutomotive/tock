@@ -15,10 +15,13 @@ pub trait DigestAlgorithm {
     /// Digest length, in bytes.
     const DIGEST_LEN: usize;
 
+    /// Zeroed fixed-size byte array for storing a digest produced by this algorithm.
+    const ZEROED: Self::Output;
+
     /// Fixed-size byte array containing a digest produced by this algorithm.
     ///
     /// The byte length of this type must equal [`Self::DIGEST_LEN`].
-    type Output: AsRef<[u8]> + AsMut<[u8]>;
+    type Output: AsRef<[u8]> + AsMut<[u8]> + Sized;
 }
 
 macro_rules! digest_algorithm {
@@ -28,6 +31,7 @@ macro_rules! digest_algorithm {
 
         impl DigestAlgorithm for $name {
             const DIGEST_LEN: usize = $digest_len;
+            const ZEROED: Self::Output = [0u8; $digest_len];
             type Output = [u8; $digest_len];
         }
     };
@@ -38,7 +42,14 @@ digest_algorithm!(Sha1, 20);
 digest_algorithm!(Sha224, 28);
 digest_algorithm!(Sha256, 32);
 digest_algorithm!(Sha384, 48);
+digest_algorithm!(Sha512_224, 28);
+digest_algorithm!(Sha512_256, 32);
 digest_algorithm!(Sha512, 64);
+digest_algorithm!(Sha3_224, 28);
+digest_algorithm!(Sha3_256, 32);
+digest_algorithm!(Sha3_384, 48);
+digest_algorithm!(Sha3_512, 64);
+digest_algorithm!(Sm3, 32);
 
 /// Computes a message digest using algorithm `A`.
 pub trait Digest<A: DigestAlgorithm> {
