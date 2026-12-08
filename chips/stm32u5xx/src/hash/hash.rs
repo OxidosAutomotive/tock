@@ -15,6 +15,7 @@ use cortexm33::dma_fence::CortexMDmaFence;
 use kernel::ErrorCode;
 use kernel::deferred_call::{DeferredCall, DeferredCallClient};
 use kernel::hil::crypto::digest::{Digest, DigestClient, Md5, Sha1, Sha224, Sha256};
+use kernel::processbuffer::ReadableProcessSlice;
 use kernel::utilities::StaticRef;
 use kernel::utilities::cells::{MapCell, OptionalCell};
 use kernel::utilities::dma_slice::{DmaSubSlice, DmaSubSliceMut, DmaSubSliceMutImmut};
@@ -205,10 +206,18 @@ impl Hash<'_> {
     fn get_digest(&self) -> Result<(), ErrorCode> {
         if let Some(client) = self.client.get() {
             match client {
-                HashClient::Md5(client) => client.write_digest(&self.output::<16>())?,
-                HashClient::Sha1(client) => client.write_digest(&self.output::<20>())?,
-                HashClient::Sha224(client) => client.write_digest(&self.output::<28>())?,
-                HashClient::Sha256(client) => client.write_digest(&self.output::<32>())?,
+                HashClient::Md5(client) => {
+                    client.write_digest(&mut |out| out.copy_from_slice(&self.output::<16>()))?
+                }
+                HashClient::Sha1(client) => {
+                    client.write_digest(&mut |out| out.copy_from_slice(&self.output::<20>()))?
+                }
+                HashClient::Sha224(client) => {
+                    client.write_digest(&mut |out| out.copy_from_slice(&self.output::<28>()))?
+                }
+                HashClient::Sha256(client) => {
+                    client.write_digest(&mut |out| out.copy_from_slice(&self.output::<32>()))?
+                }
             }
             Ok(())
         } else {
@@ -245,19 +254,41 @@ impl Hash<'_> {
         match self.transfer_mode.get() {
             // CPU
             TransferMode::DirectStream => {
-                let mut buffer = [0u8; FIFO_SIZE];
-                let fifo_space = (self.regs.sr.read(SR::NBWE) * 4) as usize;
-                // let space_limit = fifo_space.min(FIFO_SIZE);
-                let bytes_read = client.read_input(&mut buffer[..fifo_space])?;
-                self.write_data_cpu(&buffer[..bytes_read]);
-                Ok((bytes_read, true))
+                let room = ((self.regs.sr.read(SR::NBWE) * 4) as usize).min(FIFO_SIZE);
+                let mut taken = 0;
+                client.read_input(&mut |input| {
+                    let n = input.len().min(room);
+                    input
+                        .get(..n)
+                        .ok_or(ErrorCode::NOMEM)
+                        .and_then(|chunk| self.write_data_cpu(chunk))?;
+                    taken += n;
+                    Ok(n)
+                })?;
+                if taken == 0 {
+                    return Err(ErrorCode::SIZE);
+                }
+                Ok((taken, true))
             }
             // DMA
             TransferMode::Dma(_) => {
                 let mut dma_buffer = self.data_buffer.take().ok_or(ErrorCode::FAIL)?;
                 dma_buffer.reset();
-                let bytes_read = client.read_input(dma_buffer.as_mut_slice())?;
-                dma_buffer.slice(..bytes_read);
+                let capacity = dma_buffer.len();
+                let mut filled = 0;
+                let result = client.read_input(&mut |input| {
+                    let n = input.len().min(capacity);
+                    input.get(..n).ok_or(ErrorCode::NOMEM).and_then(|chunk| {
+                        chunk.copy_to_slice_or_err(&mut dma_buffer.as_mut_slice()[..n])
+                    })?;
+                    filled += n;
+                    Ok(n)
+                });
+                if let Err(error) = result {
+                    self.data_buffer.replace(dma_buffer);
+                    return Err(error);
+                }
+                dma_buffer.slice(..filled);
 
                 if let (Some(dma), Some(dma_channel)) = (self.dma.get(), self.dma_channel.get()) {
                     if !self.leftover.is_empty() {
@@ -265,13 +296,13 @@ impl Hash<'_> {
                         if self.trim_dma_subslice(&mut dma_buffer) {
                             if dma_buffer.len() == 0 {
                                 // Already finished with everything, no need for DMA transfer
-                                return Ok((bytes_read, true));
+                                return Ok((filled, true));
                             }
                         } else {
                             // Failed to write, accelerator is busy
                             // Try to write later
                             self.data_buffer.put(dma_buffer);
-                            return Ok((bytes_read, false));
+                            return Ok((filled, false));
                         }
                     }
                     // As DMA slice can be of arbitrary size whereas DMA can send only 32-bit words,
@@ -279,11 +310,11 @@ impl Hash<'_> {
                     if !dma_buffer.len().is_multiple_of(4) {
                         self.truncate_dma_subslice(&mut dma_buffer);
                         if dma_buffer.len() == 0 {
-                            return Ok((bytes_read, true));
+                            return Ok((filled, true));
                         }
                     }
                     self.start_dma_transfer(dma, dma_channel, dma_buffer);
-                    Ok((bytes_read, true))
+                    Ok((filled, true))
                 } else {
                     Err(ErrorCode::NODEVICE)
                 }
@@ -296,23 +327,28 @@ impl Hash<'_> {
     /// Usually writes only words into the accelerator.
     ///
     /// Only the last iteration accumulates bytes into leftover.
-    /// Only the last iteration accumulates bytes into leftover.
-    fn write_data_cpu(&self, buffer: &[u8]) {
+    fn write_data_cpu(&self, buffer: &ReadableProcessSlice) -> Result<(), ErrorCode> {
         let regs = self.regs;
-        let (words_to_load, leftover_to_load) = buffer.as_chunks::<4>();
+        let aligned_len = (buffer.len() >> 2) << 2;
 
         // Write 32-bit words
-        for data in words_to_load {
-            let d = u32::from_le_bytes(*data);
-            regs.din.set(d);
+        if let Some(words) = buffer.get(..aligned_len) {
+            for chunk in words.chunks(4) {
+                let mut w = [0u8; 4];
+                chunk.copy_to_slice_or_err(&mut w)?;
+                regs.din.set(u32::from_le_bytes(w));
+            }
         }
 
         // Accumulate leftover bytes
         // This code is invoked only in at the last iteration of reading data from client
-        // Driver sends buffers fitting 32-bit words to the client
-        for data in leftover_to_load {
-            self.leftover.add(*data);
+        if let Some(left) = buffer.get(aligned_len..) {
+            for b in left.iter() {
+                self.leftover.add(b.get())
+            }
         }
+
+        Ok(())
     }
 
     /// Trim the subslice to get rid of the old leftover bytes.
@@ -573,3 +609,69 @@ impl Digest<Sha256> for Hash<'_> {
         self.client.set(HashClient::Sha256(client));
     }
 }
+//
+//     fn clear_data(&self) {
+//         if self.state.get().is_none() {
+//             // No operation at the moment -> reset the peripheral keeping the settings
+//             self.regs.cr.modify(CR::INIT::SET);
+//             self.data_length.take();
+//             self.key_length.take();
+//             self.data_buffer.map(|buf| buf.reset());
+//             self.leftover.reset();
+//         } else {
+//             // Set the cancellation flag and wait for the interrupt / deferred call
+//             self.cancelled.set(true);
+//         }
+//     }
+//
+//     fn set_client(&self, client: &'static dyn kernel::hil::crypto::digest::Client) {
+//         self.client.set(HashClient::Hash(client));
+//     }
+// }
+
+// impl Hmac for Hash<'_> {
+//     fn authenticate(
+//         &self,
+//         algorithm: Algorithm,
+//         input_len: usize,
+//         key_len: usize,
+//     ) -> Result<(), ErrorCode> {
+//         if self.state.get().is_some() {
+//             return Err(ErrorCode::BUSY);
+//         }
+//
+//         let algo_val = self.parse_algo(algorithm)?;
+//
+//         let key_val = if key_len > LONG_HMAC_KEY_LEN {
+//             CR::LKEY::SET
+//         } else {
+//             CR::LKEY::CLEAR
+//         };
+//         self.key_length.set(key_len);
+//         self.data_length.set(input_len);
+//         self.regs.cr.modify(
+//             algo_val
+//                 + key_val
+//                 + CR::MDMAT::SET
+//                 + CR::DATATYPE::_8bitData
+//                 + CR::MODE::SET
+//                 + CR::INIT::SET,
+//         );
+//
+//         self.state
+//             .set(Some(State::Add(key_len, DataType::InnerKey)));
+//         self.algorithm.set(Some(algorithm));
+//
+//         if self.dma.is_some() && self.dma_channel.get().is_some() && self.data_buffer.is_some() {
+//             self.transfer_mode.set(TransferMode::Dma(false));
+//         } else {
+//             self.transfer_mode.set(TransferMode::DirectStream);
+//         }
+//         self.deferred_call.set();
+//         Ok(())
+//     }
+//
+//     fn set_hmac_client(&self, client: &'static dyn HmacClient) {
+//         self.client.set(HashClient::Hmac(client));
+//     }
+// }

@@ -1,3 +1,7 @@
+// Licensed under the Apache License, Version 2.0 or the MIT License.
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Copyright Tock Contributors 2026.
+
 //! Userspace message digests using mutex-protected digest peripherals.
 //!
 //! Read-only allow 0 contains the entire input; read-write allow 0 receives the
@@ -23,14 +27,15 @@ use capsules_core::driver_mutex::{
 };
 use kernel::errorcode::into_statuscode;
 use kernel::grant::{AllowRoCount, AllowRwCount, Grant, UpcallCount};
+use kernel::hil::crypto::digest::{Digest, DigestClient};
 use kernel::hil::crypto::digest::{
-    Digest, DigestAlgorithm, DigestClient, Md5, Sha1, Sha3_224, Sha3_256, Sha3_384, Sha3_512,
-    Sha224, Sha256, Sha384, Sha512, Sha512_224, Sha512_256, Sm3,
+    DigestAlgorithm, Md5, Sha1, Sha3_224, Sha3_256, Sha3_384, Sha3_512, Sha224, Sha256, Sha384,
+    Sha512, Sha512_224, Sha512_256, Sm3,
 };
-use kernel::processbuffer::{ReadableProcessBuffer, WriteableProcessBuffer};
+use kernel::processbuffer::{ReadableProcessBuffer, ReadableProcessSlice, WriteableProcessBuffer};
 use kernel::syscall::{CommandReturn, SyscallDriver};
 use kernel::utilities::cells::{MapCell, OptionalCell};
-use kernel::{ErrorCode, ProcessId};
+use kernel::{ErrorCode, ProcessId, debug};
 
 /// Algorithm identifiers used by command 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +110,7 @@ impl<AlgorithmType: DigestAlgorithm> Digest<AlgorithmType> for UnavailableDigest
 
     fn set_client(&self, _client: &'static dyn DigestClient<AlgorithmType>) {}
 }
+
 /// Syscall driver number.
 pub const DRIVER_NUM: usize = driver::NUM::Sha as usize;
 
@@ -258,10 +264,13 @@ fn begin<AlgorithmType: DigestAlgorithm, Driver: Digest<AlgorithmType> + 'static
     client: &'static dyn DigestClient<AlgorithmType>,
     len: usize,
 ) -> Result<DriverMutexRef<Driver>, ErrorCode> {
+    // debug!("Entered begin");
     let driver = resource
         .downcast::<Driver>()
         .map_err(|_| ErrorCode::INVAL)?;
+    // debug!("Set the client");
     driver.set_client(client);
+    // debug!("Start digest");
     driver.digest(len)?;
     Ok(driver)
 }
@@ -412,6 +421,7 @@ impl<
     }
 
     fn start(&self, processid: ProcessId, algorithm: Algorithm) -> Result<(), ErrorCode> {
+        // debug!("Entered the start, requested: {:?}", algorithm);
         let supported = match algorithm {
             Algorithm::Md5 => self.md5.mutex.is_some(),
             Algorithm::Sha1 => self.sha1.mutex.is_some(),
@@ -428,21 +438,26 @@ impl<
             Algorithm::Sm3 => self.sm3.mutex.is_some(),
         };
         if !supported {
+            // debug!("Not supported");
             return Err(ErrorCode::NOSUPPORT);
         }
         if self.request.get().is_some() {
+            // debug!("BUSY!");
             return Err(ErrorCode::BUSY);
         }
         let input_len = self
             .apps
             .enter(processid, |_, buffers| {
+                // debug!("Check output buffer");
                 let output = buffers
                     .get_readwrite_processbuffer(rw_allow::OUTPUT)
                     .map_err(|_| ErrorCode::RESERVE)?;
 
+                // debug!("Check output buffer size");
                 if output.len() < algorithm.digest_len() {
                     return Err(ErrorCode::SIZE);
                 }
+                // debug!("Check input buffer");
                 let input = buffers
                     .get_readonly_processbuffer(ro_allow::INPUT)
                     .map_err(|_| ErrorCode::RESERVE)?;
@@ -450,6 +465,7 @@ impl<
             })
             .map_err(ErrorCode::from)??;
 
+        // debug!("Set the request");
         self.request.set(Some(Request {
             processid,
             algorithm,
@@ -457,6 +473,7 @@ impl<
             offset: 0,
             written: false,
         }));
+        // debug!("Request the mutex resource");
         let result = match algorithm {
             Algorithm::Md5 => self.md5.request(),
             Algorithm::Sha1 => self.sha1.request(),
@@ -475,53 +492,62 @@ impl<
         if result.is_err() {
             self.request.set(None);
         }
+        //debug!("Init successful");
         result
     }
 
-    fn read(&self, input: &mut [u8]) -> Result<usize, ErrorCode> {
+    fn read(
+        &self,
+        sink: &mut dyn FnMut(&ReadableProcessSlice) -> Result<usize, ErrorCode>,
+    ) -> Result<(), ErrorCode> {
         let mut request = self.request.get().ok_or(ErrorCode::OFF)?;
-        let count = input.len().min(request.input_len - request.offset);
+        let count = request.input_len - request.offset;
         if count == 0 {
-            return Ok(0);
+            return Err(ErrorCode::ALREADY);
         }
         self.apps
             .enter(request.processid, |_, buffers| {
                 buffers
-                    .get_readonly_processbuffer(0)
+                    .get_readonly_processbuffer(ro_allow::INPUT)
                     .map_err(|_| ErrorCode::RESERVE)?
                     .enter(|source| {
                         if source.len() < request.input_len {
                             return Err(ErrorCode::SIZE);
                         }
-                        source[request.offset..request.offset + count]
-                            .copy_to_slice_or_err(&mut input[..count])
+                        let count = sink(&source[request.offset..])?;
+                        request.offset += count;
+                        self.request.set(Some(request));
+                        Ok(())
                     })
                     .map_err(|_| ErrorCode::RESERVE)?
             })
             .map_err(ErrorCode::from)??;
-        request.offset += count;
-        self.request.set(Some(request));
-        Ok(count)
+        Ok(())
     }
 
-    fn write(&self, digest: &[u8]) -> Result<(), ErrorCode> {
+    fn write<AlgorithmType: DigestAlgorithm>(
+        &self,
+        fill: &mut dyn FnMut(&mut AlgorithmType::Output),
+    ) -> Result<(), ErrorCode> {
         let mut request = self.request.get().ok_or(ErrorCode::OFF)?;
+        let mut digest = AlgorithmType::ZEROED;
         if request.written || request.offset != request.input_len {
             return Err(ErrorCode::FAIL);
         }
-        if digest.len() != request.algorithm.digest_len() {
+        if digest.as_ref().len() != request.algorithm.digest_len() {
             return Err(ErrorCode::SIZE);
         }
         self.apps
             .enter(request.processid, |_, buffers| {
                 buffers
-                    .get_readwrite_processbuffer(0)
+                    .get_readwrite_processbuffer(rw_allow::OUTPUT)
                     .map_err(|_| ErrorCode::RESERVE)?
                     .mut_enter(|output| {
-                        if output.len() < digest.len() {
+                        if output.len() < digest.as_ref().len() {
                             return Err(ErrorCode::SIZE);
                         }
-                        output[..digest.len()].copy_from_slice_or_err(digest)
+                        fill(&mut digest);
+                        output[..digest.as_ref().len()].copy_from_slice_or_err(digest.as_ref())
                     })
                     .map_err(|_| ErrorCode::RESERVE)?
             })
@@ -532,9 +558,12 @@ impl<
     }
 
     fn finish(&self, result: Result<(), ErrorCode>) {
+        // debug!("Entered finish");
+        //debug!("Result: {:?}", result);
         let request = self.request.take();
         self.active.take().map(ActiveDriver::release);
         if let Some(request) = request {
+            // debug!("There is a request");
             let result = result.and(if request.written {
                 Ok(())
             } else {
@@ -545,6 +574,7 @@ impl<
             } else {
                 0
             };
+            //debug!("Enter the app");
             let _ = self.apps.enter(request.processid, |_, buffers| {
                 let _ = buffers.schedule_upcall(upcall::HASH, (into_statuscode(result), length, 0));
             });
@@ -636,10 +666,12 @@ impl<
     >
 {
     fn ready(&'static self, resource: DriverMutexAny) {
+        // debug!("Entered ready");
         let Some(request) = self.request.get() else {
             return;
         };
         // Check if the app is alive
+        // debug!("Entered ready");
         let result = self
             .apps
             .enter(request.processid, |_, _| ())
@@ -649,6 +681,7 @@ impl<
             self.finish(Err(error));
             return;
         }
+        //debug!("All the checks passed, start the operation");
         let result = match request.algorithm {
             Algorithm::Md5 => {
                 begin::<Md5, Md5Driver>(resource, self, request.input_len).map(ActiveDriver::Md5)
@@ -692,8 +725,10 @@ impl<
                 begin::<Sm3, Sm3Driver>(resource, self, request.input_len).map(ActiveDriver::Sm3)
             }
         };
+        // debug!("Check if we actually started");
         match result {
             Ok(driver) => {
+                // debug!("START");
                 self.active.replace(driver);
             }
             Err(error) => self.finish(Err(error)),
@@ -733,12 +768,18 @@ impl<
         Sm3Driver,
     >
 {
-    fn read_input(&self, input: &mut [u8]) -> Result<usize, ErrorCode> {
-        self.read(input)
+    fn read_input(
+        &self,
+        sink: &mut dyn FnMut(&ReadableProcessSlice) -> Result<usize, ErrorCode>,
+    ) -> Result<(), ErrorCode> {
+        self.read(sink)
     }
 
-    fn write_digest(&self, digest: &AlgorithmType::Output) -> Result<(), ErrorCode> {
-        self.write(digest.as_ref())
+    fn write_digest(
+        &self,
+        fill: &mut dyn FnMut(&mut AlgorithmType::Output),
+    ) -> Result<(), ErrorCode> {
+        self.write::<AlgorithmType>(fill)
     }
 
     fn digest_done(&self, result: Result<(), ErrorCode>) {

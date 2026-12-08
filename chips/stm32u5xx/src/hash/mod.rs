@@ -3,5 +3,7 @@
 // Copyright OxidOS Automotive 2026.
 
 pub mod hash;
-pub mod regs;
+mod regs;
 mod utils;
+
+pub use regs::HASH_BASE;
