@@ -32,10 +32,10 @@ use kernel::hil::crypto::digest::{
     DigestAlgorithm, Md5, Sha1, Sha3_224, Sha3_256, Sha3_384, Sha3_512, Sha224, Sha256, Sha384,
     Sha512, Sha512_224, Sha512_256, Sm3,
 };
-use kernel::processbuffer::{ReadableProcessBuffer, ReadableProcessSlice, WriteableProcessBuffer};
+use kernel::processbuffer::{ReadableProcessBuffer, WriteableProcessBuffer};
 use kernel::syscall::{CommandReturn, SyscallDriver};
 use kernel::utilities::cells::{MapCell, OptionalCell};
-use kernel::{ErrorCode, ProcessId, debug};
+use kernel::{ErrorCode, ProcessId};
 
 /// Algorithm identifiers used by command 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -496,10 +496,7 @@ impl<
         result
     }
 
-    fn read(
-        &self,
-        sink: &mut dyn FnMut(&ReadableProcessSlice) -> Result<usize, ErrorCode>,
-    ) -> Result<(), ErrorCode> {
+    fn read(&self, sink: &mut dyn FnMut(&[u8]) -> usize) -> Result<(), ErrorCode> {
         let mut request = self.request.get().ok_or(ErrorCode::OFF)?;
         let count = request.input_len - request.offset;
         if count == 0 {
@@ -514,7 +511,7 @@ impl<
                         if source.len() < request.input_len {
                             return Err(ErrorCode::SIZE);
                         }
-                        let count = sink(&source[request.offset..])?;
+                        let count = sink(source[request.offset..].into());
                         request.offset += count;
                         self.request.set(Some(request));
                         Ok(())
@@ -768,10 +765,7 @@ impl<
         Sm3Driver,
     >
 {
-    fn read_input(
-        &self,
-        sink: &mut dyn FnMut(&ReadableProcessSlice) -> Result<usize, ErrorCode>,
-    ) -> Result<(), ErrorCode> {
+    fn read_input(&self, sink: &mut dyn FnMut(&[u8]) -> usize) -> Result<(), ErrorCode> {
         self.read(sink)
     }
 

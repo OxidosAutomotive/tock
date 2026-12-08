@@ -871,6 +871,12 @@ impl<'a> From<&'a mut [u8]> for &'a ReadableProcessSlice {
     }
 }
 
+impl<'a> Into<&'a [u8]> for &'a ReadableProcessSlice {
+    fn into(self) -> &'a [u8] {
+        unsafe { core::mem::transmute(self) }
+    }
+}
+
 impl ReadableProcessSlice {
     /// Copy the contents of a [`ReadableProcessSlice`] into a mutable
     /// slice reference.
