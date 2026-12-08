@@ -8,7 +8,6 @@ use core::cell::Cell;
 
 use kernel::ErrorCode;
 use kernel::hil::crypto::digest::{DigestClient, Md5, Sha1, Sha224, Sha256};
-use kernel::processbuffer::ReadableProcessSlice;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum State {
@@ -52,15 +51,12 @@ pub(crate) enum HashClient<'a> {
 }
 
 impl HashClient<'_> {
-    pub(crate) fn read_input(
-        &self,
-        sink: &mut dyn FnMut(&ReadableProcessSlice) -> Result<usize, ErrorCode>,
-    ) -> Result<(), ErrorCode> {
+    pub(crate) fn read_input(&self, input: &mut [u8]) -> Result<usize, ErrorCode> {
         match self {
-            HashClient::Md5(client) => client.read_input(sink),
-            HashClient::Sha1(client) => client.read_input(sink),
-            HashClient::Sha224(client) => client.read_input(sink),
-            HashClient::Sha256(client) => client.read_input(sink),
+            HashClient::Md5(client) => client.read_input(input),
+            HashClient::Sha1(client) => client.read_input(input),
+            HashClient::Sha224(client) => client.read_input(input),
+            HashClient::Sha256(client) => client.read_input(input),
         }
     }
 
