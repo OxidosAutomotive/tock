@@ -15,10 +15,11 @@ use cortexm33::dma_fence::CortexMDmaFence;
 use kernel::ErrorCode;
 use kernel::deferred_call::{DeferredCall, DeferredCallClient};
 use kernel::hil::crypto::digest::{Digest, DigestClient, Md5, Sha1, Sha224, Sha256};
+use kernel::processbuffer::ReadableProcessByte;
 use kernel::utilities::StaticRef;
 use kernel::utilities::cells::{MapCell, OptionalCell};
-use kernel::utilities::dma_slice::{DmaSubSlice, DmaSubSliceMut, DmaSubSliceMutImmut};
-use kernel::utilities::leasable_buffer::{SubSlice, SubSliceMut, SubSliceMutImmut};
+use kernel::utilities::dma_slice::DmaSubSliceMut;
+use kernel::utilities::leasable_buffer::SubSliceMut;
 use tock_registers_v0::interfaces::{ReadWriteable, Readable, Writeable};
 
 // const LONG_HMAC_KEY_LEN: usize = 64;
@@ -274,7 +275,10 @@ impl Hash<'_> {
                 let mut filled = 0;
                 let result = client.read_input(&mut |input| {
                     let n = input.len().min(capacity);
-                    dma_buffer.as_mut_slice()[..n].copy_from_slice(&input[..n]);
+                    // dma_buffer.as_mut_slice()[..n].copy_from_slice(&input[..n]);
+                    for (i, d) in input[..n].iter().zip(&mut dma_buffer.as_mut_slice()[..n]) {
+                        *d = i.get();
+                    }
                     filled += n;
                     n
                 });
@@ -321,13 +325,13 @@ impl Hash<'_> {
     /// Usually writes only words into the accelerator.
     ///
     /// Only the last iteration accumulates bytes into leftover.
-    fn write_data_cpu(&self, buffer: &[u8]) {
+    fn write_data_cpu(&self, buffer: &[ReadableProcessByte]) {
         let regs = self.regs;
         let (words_to_load, leftover_to_load) = buffer.as_chunks::<4>();
 
         // Write 32-bit words
-        for data in words_to_load {
-            let d = u32::from_le_bytes(*data);
+        for [a, b, c, d] in words_to_load {
+            let d = u32::from_le_bytes([a.get(), b.get(), c.get(), d.get()]);
             regs.din.set(d);
         }
 
@@ -335,7 +339,7 @@ impl Hash<'_> {
         // This code is invoked only in at the last iteration of reading data from client
         // Driver sends buffers fitting 32-bit words to the client
         for data in leftover_to_load {
-            self.leftover.add(*data);
+            self.leftover.add(data.get());
         }
     }
 
