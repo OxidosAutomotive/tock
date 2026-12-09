@@ -8,7 +8,6 @@
 
 use kernel::capabilities::{self, MemoryAllocationCapability};
 use kernel::component::Component;
-use kernel::debug;
 use kernel::debug::PanicResources;
 use kernel::hil::gpio::{Configure, Output};
 use kernel::hil::symmetric_encryption::AES256;
@@ -678,8 +677,6 @@ pub unsafe fn main() {
     let main_loop_capability = create_capability!(capabilities::MainLoopCapability);
 
     let (board_kernel, platform, chip) = start();
-
-    debug!("Initialization complete. Entering main loop");
 
     // Hand over control to the Tock Kernel Loop
     board_kernel.kernel_loop::<NucleoU545RE, ChipHw, { NUM_PROCS as u8 }>(
