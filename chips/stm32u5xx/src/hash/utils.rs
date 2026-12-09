@@ -44,14 +44,14 @@ pub(crate) enum DataType {
 
 #[derive(Clone, Copy)]
 pub(crate) enum HashClient<'a> {
-    Md5(&'a dyn DigestClient<Md5>),
-    Sha1(&'a dyn DigestClient<Sha1>),
-    Sha224(&'a dyn DigestClient<Sha224>),
-    Sha256(&'a dyn DigestClient<Sha256>),
+    Md5(&'a dyn DigestClient<Md5, crate::hash::hash::Hash<'a>>),
+    Sha1(&'a dyn DigestClient<Sha1, crate::hash::hash::Hash<'a>>),
+    Sha224(&'a dyn DigestClient<Sha224, crate::hash::hash::Hash<'a>>),
+    Sha256(&'a dyn DigestClient<Sha256, crate::hash::hash::Hash<'a>>),
 }
 
-impl HashClient<'_> {
-    pub(crate) fn read_input(&self, sink: &mut dyn FnMut(&[u8]) -> usize) -> Result<(), ErrorCode> {
+impl<'a> HashClient<'a> {
+    pub(crate) fn read_input(&self, sink: &crate::hash::hash::Hash<'a>) -> Result<(), ErrorCode> {
         match self {
             HashClient::Md5(client) => client.read_input(sink),
             HashClient::Sha1(client) => client.read_input(sink),

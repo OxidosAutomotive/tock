@@ -826,6 +826,39 @@ impl ReadableProcessByte {
     }
 }
 
+pub trait ReadByte {
+    fn read_byte(&self) -> u8;
+
+    #[inline]
+    fn copy_into(src: &[Self], dst: &mut [u8])
+    where
+        Self: Sized,
+    {
+        for (d, s) in dst.iter_mut().zip(src) {
+            *d = s.read_byte();
+        }
+    }
+}
+
+impl ReadByte for u8 {
+    #[inline(always)]
+    fn read_byte(&self) -> u8 {
+        *self
+    }
+    #[inline]
+    fn copy_into(src: &[u8], dst: &mut [u8]) {
+        let n = src.len().min(dst.len());
+        dst[..n].copy_from_slice(&src[..n]);
+    }
+}
+
+impl ReadByte for ReadableProcessByte {
+    #[inline(always)]
+    fn read_byte(&self) -> u8 {
+        self.get()
+    }
+}
+
 /// Readable and accessible slice of memory of a process buffer.
 ///
 ///

@@ -14,11 +14,12 @@ use crate::hash::utils::{DataType, HashClient, Leftover, State, TransferMode};
 use cortexm33::dma_fence::CortexMDmaFence;
 use kernel::ErrorCode;
 use kernel::deferred_call::{DeferredCall, DeferredCallClient};
-use kernel::hil::crypto::digest::{Digest, DigestClient, Md5, Sha1, Sha224, Sha256};
+use kernel::hil::crypto::digest::{Digest, DigestClient, DigestSink, Md5, Sha1, Sha224, Sha256};
+use kernel::processbuffer::ReadByte;
 use kernel::utilities::StaticRef;
 use kernel::utilities::cells::{MapCell, OptionalCell};
-use kernel::utilities::dma_slice::{DmaSubSlice, DmaSubSliceMut, DmaSubSliceMutImmut};
-use kernel::utilities::leasable_buffer::{SubSlice, SubSliceMut, SubSliceMutImmut};
+use kernel::utilities::dma_slice::DmaSubSliceMut;
+use kernel::utilities::leasable_buffer::SubSliceMut;
 use tock_registers_v0::interfaces::{ReadWriteable, Readable, Writeable};
 
 // const LONG_HMAC_KEY_LEN: usize = 64;
@@ -205,18 +206,10 @@ impl Hash<'_> {
     fn get_digest(&self) -> Result<(), ErrorCode> {
         if let Some(client) = self.client.get() {
             match client {
-                HashClient::Md5(client) => {
-                    client.write_digest(&mut |out| out.copy_from_slice(&self.output::<16>()))?
-                }
-                HashClient::Sha1(client) => {
-                    client.write_digest(&mut |out| out.copy_from_slice(&self.output::<20>()))?
-                }
-                HashClient::Sha224(client) => {
-                    client.write_digest(&mut |out| out.copy_from_slice(&self.output::<28>()))?
-                }
-                HashClient::Sha256(client) => {
-                    client.write_digest(&mut |out| out.copy_from_slice(&self.output::<32>()))?
-                }
+                HashClient::Md5(client) => client.write_digest(&self.output::<16>())?,
+                HashClient::Sha1(client) => client.write_digest(&self.output::<20>())?,
+                HashClient::Sha224(client) => client.write_digest(&self.output::<28>())?,
+                HashClient::Sha256(client) => client.write_digest(&self.output::<32>())?,
             }
             Ok(())
         } else {
@@ -542,7 +535,23 @@ impl DeferredCallClient for Hash<'_> {
     }
 }
 
+impl DigestSink for Hash<'_> {
+    fn absorb<B: ReadByte>(&self, d: &[B]) -> usize {
+        match self.transfer_mode.get() {
+            TransferMode::Cpu => self.write_data_cpu(d),
+            TransferMode::Dma(_) => self.dma_buffer.map_or(0, |buf| {
+                let dst = buf.as_mut_slice();
+                let n = d.len().min(dst.len());
+                B::copy_into(&d[..n], &mut dst[..n]);
+                n
+            }),
+        }
+    }
+}
+
 impl Digest<Md5> for Hash<'_> {
+    type Sink = Self;
+
     fn digest(&self, len: usize) -> Result<(), ErrorCode> {
         if let Some(client @ HashClient::Md5(_)) = self.client.get() {
             self.start(len, &client)
@@ -557,6 +566,8 @@ impl Digest<Md5> for Hash<'_> {
 }
 
 impl Digest<Sha1> for Hash<'_> {
+    type Sink = Self;
+
     fn digest(&self, len: usize) -> Result<(), ErrorCode> {
         if let Some(client @ HashClient::Sha1(_)) = self.client.get() {
             self.start(len, &client)
@@ -565,12 +576,14 @@ impl Digest<Sha1> for Hash<'_> {
         }
     }
 
-    fn set_client(&self, client: &'static dyn DigestClient<Sha1>) {
+    fn set_client(&self, client: &'static dyn DigestClient<Sha1, Self::Sink>) {
         self.client.set(HashClient::Sha1(client));
     }
 }
 
 impl Digest<Sha224> for Hash<'_> {
+    type Sink = Self;
+
     fn digest(&self, len: usize) -> Result<(), ErrorCode> {
         if let Some(client @ HashClient::Sha224(_)) = self.client.get() {
             self.start(len, &client)
@@ -579,12 +592,14 @@ impl Digest<Sha224> for Hash<'_> {
         }
     }
 
-    fn set_client(&self, client: &'static dyn DigestClient<Sha224>) {
+    fn set_client(&self, client: &'static dyn DigestClient<Sha224, Self::Sink>) {
         self.client.set(HashClient::Sha224(client));
     }
 }
 
 impl Digest<Sha256> for Hash<'_> {
+    type Sink = Self;
+
     fn digest(&self, len: usize) -> Result<(), ErrorCode> {
         if let Some(client @ HashClient::Sha256(_)) = self.client.get() {
             self.start(len, &client)
@@ -593,73 +608,7 @@ impl Digest<Sha256> for Hash<'_> {
         }
     }
 
-    fn set_client(&self, client: &'static dyn DigestClient<Sha256>) {
+    fn set_client(&self, client: &'static dyn DigestClient<Sha256, Self::Sink>) {
         self.client.set(HashClient::Sha256(client));
     }
 }
-//
-//     fn clear_data(&self) {
-//         if self.state.get().is_none() {
-//             // No operation at the moment -> reset the peripheral keeping the settings
-//             self.regs.cr.modify(CR::INIT::SET);
-//             self.data_length.take();
-//             self.key_length.take();
-//             self.data_buffer.map(|buf| buf.reset());
-//             self.leftover.reset();
-//         } else {
-//             // Set the cancellation flag and wait for the interrupt / deferred call
-//             self.cancelled.set(true);
-//         }
-//     }
-//
-//     fn set_client(&self, client: &'static dyn kernel::hil::crypto::digest::Client) {
-//         self.client.set(HashClient::Hash(client));
-//     }
-// }
-
-// impl Hmac for Hash<'_> {
-//     fn authenticate(
-//         &self,
-//         algorithm: Algorithm,
-//         input_len: usize,
-//         key_len: usize,
-//     ) -> Result<(), ErrorCode> {
-//         if self.state.get().is_some() {
-//             return Err(ErrorCode::BUSY);
-//         }
-//
-//         let algo_val = self.parse_algo(algorithm)?;
-//
-//         let key_val = if key_len > LONG_HMAC_KEY_LEN {
-//             CR::LKEY::SET
-//         } else {
-//             CR::LKEY::CLEAR
-//         };
-//         self.key_length.set(key_len);
-//         self.data_length.set(input_len);
-//         self.regs.cr.modify(
-//             algo_val
-//                 + key_val
-//                 + CR::MDMAT::SET
-//                 + CR::DATATYPE::_8bitData
-//                 + CR::MODE::SET
-//                 + CR::INIT::SET,
-//         );
-//
-//         self.state
-//             .set(Some(State::Add(key_len, DataType::InnerKey)));
-//         self.algorithm.set(Some(algorithm));
-//
-//         if self.dma.is_some() && self.dma_channel.get().is_some() && self.data_buffer.is_some() {
-//             self.transfer_mode.set(TransferMode::Dma(false));
-//         } else {
-//             self.transfer_mode.set(TransferMode::DirectStream);
-//         }
-//         self.deferred_call.set();
-//         Ok(())
-//     }
-//
-//     fn set_hmac_client(&self, client: &'static dyn HmacClient) {
-//         self.client.set(HashClient::Hmac(client));
-//     }
-// }

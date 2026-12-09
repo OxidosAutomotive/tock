@@ -10,7 +10,7 @@ use crate::{
     ErrorCode,
     hil::crypto::digest::{
         DigestAlgorithm,
-        one_shot::{Digest, DigestClient},
+        one_shot::{Digest, DigestClient, DigestSink},
     },
     processbuffer::ReadableProcessSlice,
 };
@@ -62,14 +62,16 @@ pub trait StreamingDigest<A: DigestAlgorithm>: Digest<A> {
     /// Set the client that will receive callbacks for streaming digest operations.
     fn set_streaming_client(
         &self,
-        client: &'static dyn StreamingDigestClient<A, Self::DigestContext>,
+        client: &'static dyn StreamingDigestClient<A, Self::Sink, Self::DigestContext>,
     );
 }
 
 /// Client callbacks for [`StreamingDigest`] operations.
 ///
 /// The data callbacks of [`DigestClient`] are used for streaming digest operations.
-pub trait StreamingDigestClient<A: DigestAlgorithm, C: Context>: DigestClient<A> {
+pub trait StreamingDigestClient<A: DigestAlgorithm, S: DigestSink, C: Context>:
+    DigestClient<A, S>
+{
     /// Supply input to update the state, together with the context of the message.
     ///
     /// The driver issues this callback one or more times during a

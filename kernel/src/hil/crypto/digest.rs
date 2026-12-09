@@ -59,5 +59,5 @@ digest_algorithm!(Sm3, 32, 512 >> 3);
 mod one_shot;
 mod streaming;
 
-pub use one_shot::{Digest, DigestClient};
+pub use one_shot::{Digest, DigestClient, DigestSink};
 pub use streaming::{Context, StreamingDigest, StreamingDigestClient};

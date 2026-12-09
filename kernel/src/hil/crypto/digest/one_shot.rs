@@ -4,10 +4,16 @@
 
 //! Interfaces for message digest algorithms performing calculations in one run.
 
-use crate::{ErrorCode, hil::crypto::digest::DigestAlgorithm};
+use crate::{ErrorCode, hil::crypto::digest::DigestAlgorithm, processbuffer::ReadByte};
+
+pub trait DigestSink {
+    fn absorb<B: ReadByte>(&self, data: &[B]) -> usize;
+}
 
 /// Computes a message digest using algorithm `A`.
 pub trait Digest<A: DigestAlgorithm> {
+    type Sink: DigestSink;
+
     /// Initiate a digest operation over `len` bytes of input.
     ///
     /// Input is retrieved through [`DigestClient::read_input`]. The computed digest is returned
@@ -21,11 +27,11 @@ pub trait Digest<A: DigestAlgorithm> {
     fn digest(&self, len: usize) -> Result<(), ErrorCode>;
 
     /// Set the client that will receive callbacks for digest operations.
-    fn set_client(&self, client: &'static dyn DigestClient<A>);
+    fn set_client(&self, client: &'static dyn DigestClient<A, Self::Sink>);
 }
 
 /// Client callbacks for [`Digest`] operations.
-pub trait DigestClient<A: DigestAlgorithm> {
+pub trait DigestClient<A: DigestAlgorithm, S: DigestSink> {
     /// Supply input to hash.
     ///
     /// The client passes the unconsumed bytes of the message to `sink`, which absorbs a portion of the slice
@@ -36,14 +42,14 @@ pub trait DigestClient<A: DigestAlgorithm> {
     /// return between one byte and `input.len()` bytes for each nonempty request. A zero or
     /// oversized count terminates the operation with [`ErrorCode::SIZE`]. Empty messages do
     /// not cause input callbacks.
-    fn read_input(&self, sink: &mut dyn FnMut(&[u8]) -> usize) -> Result<(), ErrorCode>;
+    fn read_input(&self, sink: &S) -> Result<(), ErrorCode>;
 
     /// Return the computed digest.
     ///
     /// The driver must call this exactly once, after it has taken all input and before signaling
     /// successful completion. The client calls `fill` exactly once with the storage that receives
     /// the digest of all input bytes. `fill` overwrites all of it.
-    fn write_digest(&self, fill: &mut dyn FnMut(&mut A::Output)) -> Result<(), ErrorCode>;
+    fn write_digest(&self, output: &A::Output) -> Result<(), ErrorCode>;
 
     /// Signal completion of a digest operation.
     ///
