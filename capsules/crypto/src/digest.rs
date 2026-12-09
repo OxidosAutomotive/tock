@@ -27,12 +27,12 @@ use capsules_core::driver_mutex::{
 };
 use kernel::errorcode::into_statuscode;
 use kernel::grant::{AllowRoCount, AllowRwCount, Grant, UpcallCount};
-use kernel::hil::crypto::digest::{Digest, DigestClient};
+use kernel::hil::crypto::digest::{Digest, DigestClient, DigestSink};
 use kernel::hil::crypto::digest::{
     DigestAlgorithm, Md5, Sha1, Sha3_224, Sha3_256, Sha3_384, Sha3_512, Sha224, Sha256, Sha384,
     Sha512, Sha512_224, Sha512_256, Sm3,
 };
-use kernel::processbuffer::{ReadableProcessBuffer, WriteableProcessBuffer};
+use kernel::processbuffer::{ReadByte, ReadableProcessBuffer, WriteableProcessBuffer};
 use kernel::syscall::{CommandReturn, SyscallDriver};
 use kernel::utilities::cells::{MapCell, OptionalCell};
 use kernel::{ErrorCode, ProcessId};
@@ -103,14 +103,21 @@ impl Algorithm {
 /// Default type for an algorithm that has no peripheral configured.
 pub enum UnavailableDigest {}
 
+impl DigestSink for UnavailableDigest {
+    fn absorb<B: ReadByte>(&self, _data: &[B]) -> usize {
+        match *self {}
+    }
+}
+
 impl<AlgorithmType: DigestAlgorithm> Digest<AlgorithmType> for UnavailableDigest {
+    type Sink = Self;
+
     fn digest(&self, _len: usize) -> Result<(), ErrorCode> {
         Err(ErrorCode::NOSUPPORT)
     }
 
-    fn set_client(&self, _client: &'static dyn DigestClient<AlgorithmType>) {}
+    fn set_client(&self, _client: &'static dyn DigestClient<AlgorithmType, Self>) {}
 }
-
 /// Syscall driver number.
 pub const DRIVER_NUM: usize = driver::NUM::Sha as usize;
 
@@ -261,7 +268,7 @@ impl<
 
 fn begin<AlgorithmType: DigestAlgorithm, Driver: Digest<AlgorithmType> + 'static>(
     resource: DriverMutexAny,
-    client: &'static dyn DigestClient<AlgorithmType>,
+    client: &'static dyn DigestClient<AlgorithmType, Driver::Sink>,
     len: usize,
 ) -> Result<DriverMutexRef<Driver>, ErrorCode> {
     // debug!("Entered begin");
@@ -496,10 +503,10 @@ impl<
         result
     }
 
-    fn read(&self, sink: &mut dyn FnMut(&[u8]) -> usize) -> Result<(), ErrorCode> {
+    fn read<S: DigestSink>(&self, sink: &S) -> Result<usize, ErrorCode> {
         let mut request = self.request.get().ok_or(ErrorCode::OFF)?;
-        let count = request.input_len - request.offset;
-        if count == 0 {
+        let remaining = request.input_len - request.offset;
+        if remaining == 0 {
             return Err(ErrorCode::ALREADY);
         }
         self.apps
@@ -508,43 +515,42 @@ impl<
                     .get_readonly_processbuffer(ro_allow::INPUT)
                     .map_err(|_| ErrorCode::RESERVE)?
                     .enter(|source| {
-                        if source.len() < request.input_len {
+                        let src = source
+                            .iter()
+                            .as_slice()
+                            .get(request.offset..request.input_len)
+                            .ok_or(ErrorCode::SIZE)?;
+                        let n = sink.absorb(src);
+                        if n == 0 || n > remaining {
                             return Err(ErrorCode::SIZE);
                         }
-                        let count = sink(source[request.offset..].into());
-                        request.offset += count;
+                        request.offset += n;
                         self.request.set(Some(request));
-                        Ok(())
+                        Ok(n)
                     })
                     .map_err(|_| ErrorCode::RESERVE)?
             })
-            .map_err(ErrorCode::from)??;
-        Ok(())
+            .map_err(ErrorCode::from)?
     }
 
-    fn write<AlgorithmType: DigestAlgorithm>(
-        &self,
-        fill: &mut dyn FnMut(&mut AlgorithmType::Output),
-    ) -> Result<(), ErrorCode> {
+    fn write(&self, digest: &[u8]) -> Result<(), ErrorCode> {
         let mut request = self.request.get().ok_or(ErrorCode::OFF)?;
-        let mut digest = AlgorithmType::ZEROED;
         if request.written || request.offset != request.input_len {
             return Err(ErrorCode::FAIL);
         }
-        if digest.as_ref().len() != request.algorithm.digest_len() {
+        if digest.len() != request.algorithm.digest_len() {
             return Err(ErrorCode::SIZE);
         }
         self.apps
             .enter(request.processid, |_, buffers| {
                 buffers
-                    .get_readwrite_processbuffer(rw_allow::OUTPUT)
+                    .get_readwrite_processbuffer(0)
                     .map_err(|_| ErrorCode::RESERVE)?
                     .mut_enter(|output| {
-                        if output.len() < digest.as_ref().len() {
+                        if output.len() < digest.len() {
                             return Err(ErrorCode::SIZE);
                         }
-                        fill(&mut digest);
-                        output[..digest.as_ref().len()].copy_from_slice_or_err(digest.as_ref())
+                        output[..digest.len()].copy_from_slice_or_err(digest)
                     })
                     .map_err(|_| ErrorCode::RESERVE)?
             })
@@ -735,6 +741,7 @@ impl<
 
 impl<
     AlgorithmType: DigestAlgorithm,
+    S: DigestSink,
     Md5Driver: Digest<Md5> + 'static,
     Sha1Driver: Digest<Sha1> + 'static,
     Sha224Driver: Digest<Sha224> + 'static,
@@ -748,7 +755,7 @@ impl<
     Sha3_384Driver: Digest<Sha3_384> + 'static,
     Sha3_512Driver: Digest<Sha3_512> + 'static,
     Sm3Driver: Digest<Sm3> + 'static,
-> DigestClient<AlgorithmType>
+> DigestClient<AlgorithmType, S>
     for DigestDriver<
         Md5Driver,
         Sha1Driver,
@@ -765,15 +772,12 @@ impl<
         Sm3Driver,
     >
 {
-    fn read_input(&self, sink: &mut dyn FnMut(&[u8]) -> usize) -> Result<(), ErrorCode> {
+    fn read_input(&self, sink: &S) -> Result<usize, ErrorCode> {
         self.read(sink)
     }
 
-    fn write_digest(
-        &self,
-        fill: &mut dyn FnMut(&mut AlgorithmType::Output),
-    ) -> Result<(), ErrorCode> {
-        self.write::<AlgorithmType>(fill)
+    fn write_digest(&self, digest: &AlgorithmType::Output) -> Result<(), ErrorCode> {
+        self.write(digest.as_ref())
     }
 
     fn digest_done(&self, result: Result<(), ErrorCode>) {

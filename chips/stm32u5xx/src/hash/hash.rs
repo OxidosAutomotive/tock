@@ -72,6 +72,70 @@ impl<'a> Hash<'a> {
         dma.setup(dma_channel, crate::dma::DmaPeripheral::Hash, ptr, len);
         self.regs.cr.modify(CR::DMAE::SET);
     }
+
+    fn start_dma(
+        &self,
+        dma: &'a Dma,
+        ch: ChannelId,
+        mut buf: SubSliceMut<'static, u8>,
+    ) -> Result<bool, ErrorCode> {
+        if !self.leftover.is_empty() && !self.trim_dma_subslice(&mut buf) {
+            self.data_buffer.replace(buf);
+            return Ok(false);
+        }
+        if !buf.len().is_multiple_of(4) {
+            self.truncate_dma_subslice(&mut buf);
+        }
+        if buf.len() == 0 {
+            self.data_buffer.replace(buf); // nothing to send, but keep the buffer
+            return Ok(true);
+        }
+        self.start_dma_transfer(dma, ch, buf);
+        Ok(true)
+    }
+
+    fn load_data(
+        &self,
+        client: HashClient<'a>,
+        data_type: DataType,
+    ) -> Result<(usize, bool), ErrorCode> {
+        let read = || match data_type {
+            DataType::Input => client.read_input(self),
+            // DataType::InnerKey | DataType::OuterKey => client.read_key(self),
+        };
+
+        match self.transfer_mode.get() {
+            TransferMode::DirectStream => match read()? {
+                0 => Err(ErrorCode::SIZE),
+                n => Ok((n, true)),
+            },
+            TransferMode::Dma(_) => {
+                let (Some(dma), Some(ch)) = (self.dma.get(), self.dma_channel.get()) else {
+                    return Err(ErrorCode::NODEVICE); // checked before consuming any input
+                };
+                let capacity = self
+                    .data_buffer
+                    .map(|b| {
+                        b.reset();
+                        b.len()
+                    })
+                    .ok_or(ErrorCode::FAIL)?;
+
+                read()?; // buffer stays in its MapCell throughout
+
+                let mut buf = self.data_buffer.take().ok_or(ErrorCode::FAIL)?;
+                let filled = capacity - buf.len();
+                if filled == 0 {
+                    self.data_buffer.replace(buf);
+                    return Err(ErrorCode::SIZE);
+                }
+                buf.reset();
+                buf.slice(..filled);
+                self.start_dma(dma, ch, buf)
+                    .map(|started| (filled, started))
+            }
+        }
+    }
 }
 
 impl Hash<'_> {
@@ -233,94 +297,20 @@ impl Hash<'_> {
     /// Load data into the accelerator.
     ///
     /// Handles both DMA and Direct Stream operations.
-    fn load_data(
-        &self,
-        client: HashClient<'_>,
-        _data_type: DataType,
-    ) -> Result<(usize, bool), ErrorCode> {
-        // let read_from_client = |buf| match data_type {
-        //     DataType::Input => client.read_input(buf),
-        //     DataType::InnerKey | DataType::OuterKey => client.read_key(buf),
-        // };
-
-        match self.transfer_mode.get() {
-            // CPU
-            TransferMode::DirectStream => {
-                let room = ((self.regs.sr.read(SR::NBWE) * 4) as usize).min(FIFO_SIZE);
-                let mut taken = 0;
-                client.read_input(&mut |input| {
-                    let n = input.len().min(room);
-                    self.write_data_cpu(&input[..n]);
-                    taken += n;
-                    n
-                })?;
-                if taken == 0 {
-                    return Err(ErrorCode::SIZE);
-                }
-                Ok((taken, true))
-            }
-            // DMA
-            TransferMode::Dma(_) => {
-                let mut dma_buffer = self.data_buffer.take().ok_or(ErrorCode::FAIL)?;
-                dma_buffer.reset();
-                let capacity = dma_buffer.len();
-                let mut filled = 0;
-                let result = client.read_input(&mut |input| {
-                    let n = input.len().min(capacity);
-                    dma_buffer.as_mut_slice()[..n].copy_from_slice(&input[..n]);
-                    filled += n;
-                    n
-                });
-                if let Err(error) = result {
-                    self.data_buffer.replace(dma_buffer);
-                    return Err(error);
-                }
-                dma_buffer.slice(..filled);
-
-                if let (Some(dma), Some(dma_channel)) = (self.dma.get(), self.dma_channel.get()) {
-                    if !self.leftover.is_empty() {
-                        // If the leftover is not empty, it has to be filled first and written to the accelerator
-                        if self.trim_dma_subslice(&mut dma_buffer) {
-                            if dma_buffer.len() == 0 {
-                                // Already finished with everything, no need for DMA transfer
-                                return Ok((filled, true));
-                            }
-                        } else {
-                            // Failed to write, accelerator is busy
-                            // Try to write later
-                            self.data_buffer.put(dma_buffer);
-                            return Ok((filled, false));
-                        }
-                    }
-                    // As DMA slice can be of arbitrary size whereas DMA can send only 32-bit words,
-                    // it has to be ensured that DMA buffer contains only 32-bit words
-                    if !dma_buffer.len().is_multiple_of(4) {
-                        self.truncate_dma_subslice(&mut dma_buffer);
-                        if dma_buffer.len() == 0 {
-                            return Ok((filled, true));
-                        }
-                    }
-                    self.start_dma_transfer(dma, dma_channel, dma_buffer);
-                    Ok((filled, true))
-                } else {
-                    Err(ErrorCode::NODEVICE)
-                }
-            }
-        }
-    }
 
     /// Write data using CPU.
     ///
     /// Usually writes only words into the accelerator.
     ///
     /// Only the last iteration accumulates bytes into leftover.
-    fn write_data_cpu(&self, buffer: &[u8]) {
+    fn write_data_cpu<B: ReadByte>(&self, buffer: &[B]) {
         let regs = self.regs;
         let (words_to_load, leftover_to_load) = buffer.as_chunks::<4>();
 
         // Write 32-bit words
-        for data in words_to_load {
-            let d = u32::from_le_bytes(*data);
+        for [a, b, c, d] in words_to_load {
+            let d =
+                u32::from_le_bytes([a.read_byte(), b.read_byte(), c.read_byte(), d.read_byte()]);
             regs.din.set(d);
         }
 
@@ -328,7 +318,7 @@ impl Hash<'_> {
         // This code is invoked only in at the last iteration of reading data from client
         // Driver sends buffers fitting 32-bit words to the client
         for data in leftover_to_load {
-            self.leftover.add(*data);
+            self.leftover.add(data.read_byte());
         }
     }
 
@@ -538,11 +528,18 @@ impl DeferredCallClient for Hash<'_> {
 impl DigestSink for Hash<'_> {
     fn absorb<B: ReadByte>(&self, d: &[B]) -> usize {
         match self.transfer_mode.get() {
-            TransferMode::Cpu => self.write_data_cpu(d),
-            TransferMode::Dma(_) => self.dma_buffer.map_or(0, |buf| {
+            TransferMode::DirectStream => {
+                // room is a multiple of 4, so a partial word only ever happens at the end of the message
+                let room = ((self.regs.sr.read(SR::NBWE) * 4) as usize).min(FIFO_SIZE);
+                let n = d.len().min(room);
+                self.write_data_cpu(&d[..n]);
+                n
+            }
+            TransferMode::Dma(_) => self.data_buffer.map_or(0, |buf| {
                 let dst = buf.as_mut_slice();
                 let n = d.len().min(dst.len());
                 B::copy_into(&d[..n], &mut dst[..n]);
+                buf.slice(n..); // advance the window: safe even if absorb is called twice
                 n
             }),
         }
@@ -560,7 +557,7 @@ impl Digest<Md5> for Hash<'_> {
         }
     }
 
-    fn set_client(&self, client: &'static dyn DigestClient<Md5>) {
+    fn set_client(&self, client: &'static dyn DigestClient<Md5, Self::Sink>) {
         self.client.set(HashClient::Md5(client));
     }
 }

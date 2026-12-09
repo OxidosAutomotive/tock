@@ -42,7 +42,7 @@ pub trait DigestClient<A: DigestAlgorithm, S: DigestSink> {
     /// return between one byte and `input.len()` bytes for each nonempty request. A zero or
     /// oversized count terminates the operation with [`ErrorCode::SIZE`]. Empty messages do
     /// not cause input callbacks.
-    fn read_input(&self, sink: &S) -> Result<(), ErrorCode>;
+    fn read_input(&self, sink: &S) -> Result<usize, ErrorCode>;
 
     /// Return the computed digest.
     ///

@@ -51,7 +51,10 @@ pub(crate) enum HashClient<'a> {
 }
 
 impl<'a> HashClient<'a> {
-    pub(crate) fn read_input(&self, sink: &crate::hash::hash::Hash<'a>) -> Result<(), ErrorCode> {
+    pub(crate) fn read_input(
+        &self,
+        sink: &crate::hash::hash::Hash<'a>,
+    ) -> Result<usize, ErrorCode> {
         match self {
             HashClient::Md5(client) => client.read_input(sink),
             HashClient::Sha1(client) => client.read_input(sink),
