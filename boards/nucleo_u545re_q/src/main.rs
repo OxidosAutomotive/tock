@@ -21,14 +21,939 @@ use kernel::{create_capability, static_init};
 use stm32u545::gpio::PinId;
 use stm32u545::usart::{USART1_BASE, UsartRegisters};
 
+use core::cell::Cell;
+use kernel::ErrorCode;
+use kernel::hil::crypto::ecc::ecc_constants::{Curve, NistP256Constants, P_256_P_SIZE};
+use kernel::hil::crypto::ecc::ecc_math::{EccClient, EccCrypto, EccSink, VerifyEccPoint};
+use kernel::hil::crypto::modular_arithmetic::{MathClient, MathSink, ModularArithmetic};
+use stm32u545::pkc::constants::SupportedOp;
+use stm32u545::pkc::pka::Pka;
+
 pub mod io;
+
+// ---- PKA tests (quick and dirty) -------------------------------------------
+
+const fn hex<const N: usize>(s: &str) -> [u8; N] {
+    const fn nib(c: u8) -> u8 {
+        match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'f' => c - b'a' + 10,
+            b'A'..=b'F' => c - b'A' + 10,
+            _ => panic!("bad hex digit"),
+        }
+    }
+    let s = s.as_bytes();
+    assert!(s.len() == 2 * N);
+    let mut out = [0; N];
+    let mut i = 0;
+    while i < N {
+        out[i] = (nib(s[2 * i]) << 4) | nib(s[2 * i + 1]);
+        i += 1;
+    }
+    out
+}
+
+const fn cat<const N: usize>(x: &[u8], y: &[u8]) -> [u8; N] {
+    let mut out = [0; N];
+    let mut i = 0;
+    while i < x.len() {
+        out[i] = x[i];
+        i += 1;
+    }
+    let mut j = 0;
+    while j < y.len() {
+        out[i + j] = y[j];
+        j += 1;
+    }
+    out
+}
+
+const fn scalar(k: u8) -> [u8; P_256_P_SIZE] {
+    let mut out = [0; P_256_P_SIZE];
+    out[P_256_P_SIZE - 1] = k;
+    out
+}
+
+const G: [u8; 64] = cat(
+    &NistP256Constants::GENERATOR.0,
+    &NistP256Constants::GENERATOR.1,
+);
+const G_BAD: [u8; 64] = {
+    let mut p = G;
+    p[63] ^= 1;
+    p
+};
+const G2: [u8; 64] = hex(concat!(
+    "7CF27B188D034F7E8A52380304B51AC3C08969E277F21B35A60B48FC47669978",
+    "07775510DB8ED040293D9AC69F7430DBBA7DADE63CE982299E04B79D227873D1"
+));
+const G3: [u8; 64] = hex(concat!(
+    "5ECBE4D1A6330A44C8F7EF951D4BF165E6C6B721EFADA985FB41661BC6E7FD6C",
+    "8734640C4998FF7E374B06CE1A64A2ECD82AB036384FB83D9A79B127A27D5032"
+));
+const K2: [u8; P_256_P_SIZE] = scalar(2);
+const K3: [u8; P_256_P_SIZE] = scalar(3);
+
+/// `a - b` for big-endian numbers with `a >= b`.
+const fn sub<const N: usize>(a: &[u8; N], b: &[u8; N]) -> [u8; N] {
+    let mut out = [0; N];
+    let mut borrow = 0i16;
+    let mut i = N;
+    while i > 0 {
+        i -= 1;
+        let d = a[i] as i16 - b[i] as i16 - borrow;
+        borrow = if d < 0 { 1 } else { 0 };
+        out[i] = (d + 256 * borrow) as u8;
+    }
+    out
+}
+
+/// The `x` (`second == false`) or `y` coordinate of a point `x || y`.
+const fn coord(p: &[u8; 64], second: bool) -> [u8; P_256_P_SIZE] {
+    let mut out = [0; P_256_P_SIZE];
+    let off = if second { P_256_P_SIZE } else { 0 };
+    let mut i = 0;
+    while i < P_256_P_SIZE {
+        out[i] = p[off + i];
+        i += 1;
+    }
+    out
+}
+
+/// `-P = (x, p - y)`.
+const fn neg(p: &[u8; 64]) -> [u8; 64] {
+    cat(
+        &coord(p, false),
+        &sub(&NistP256Constants::P, &coord(p, true)),
+    )
+}
+
+const K1: [u8; P_256_P_SIZE] = scalar(1);
+const N_MINUS_1: [u8; P_256_P_SIZE] = sub(&NistP256Constants::N, &scalar(1));
+const N_MINUS_2: [u8; P_256_P_SIZE] = sub(&NistP256Constants::N, &scalar(2));
+const NEG_G: [u8; 64] = neg(&G);
+const NEG_G2: [u8; 64] = neg(&G2);
+const ZERO_POINT: [u8; 64] = [0; 64];
+
+#[derive(Clone, Copy)]
+enum TestOp {
+    EccAdd,
+    EccMul,
+    EccVerify,
+    Math(SupportedOp, usize),
+}
+
+struct PkaCase {
+    name: &'static str,
+    op: TestOp,
+    /// Scalar (ECC) or modulus (math).
+    a: &'static [u8],
+    /// First point (ECC) or first number (math).
+    b: &'static [u8],
+    /// Second point (ECC) or second number (math).
+    c: &'static [u8],
+    /// Bytes offered per data callback; 0 makes the client report zero.
+    chunk: usize,
+    expect: Result<&'static [u8], ErrorCode>,
+}
+
+const M241: &[u8] = &[0, 0, 0, 241];
+
+/// `v` as an `N`-byte big-endian number.
+const fn be<const N: usize>(v: u64) -> [u8; N] {
+    let mut out = [0; N];
+    let mut i = 0;
+    while i < N && i < 8 {
+        out[N - 1 - i] = (v >> (8 * i)) as u8;
+        i += 1;
+    }
+    out
+}
+
+// 241 padded to 8 bytes: a whole leading zero word above the modulus.
+const M241_8: [u8; 8] = be(241);
+const V3_8: [u8; 8] = be(3);
+const V100_8: [u8; 8] = be(100);
+const V200_8: [u8; 8] = be(200);
+const V2POW32_8: [u8; 8] = be(1 << 32);
+const R15_8: [u8; 8] = be(15);
+const R59_8: [u8; 8] = be(59);
+const R161_8: [u8; 8] = be(161);
+const R238_8: [u8; 8] = be(238);
+
+// The P-256 field prime: a modulus that fills all 32 bytes.
+const V100_32: [u8; 32] = be(100);
+const V200_32: [u8; 32] = be(200);
+const R20000_32: [u8; 32] = be(20000);
+const P_MINUS_1: [u8; 32] = sub(&NistP256Constants::P, &be(1));
+const P_MINUS_2: [u8; 32] = sub(&NistP256Constants::P, &be(2));
+const R1_32: [u8; 32] = be(1);
+const V5_8: [u8; 8] = be(5);
+const V7_8: [u8; 8] = be(7);
+const R239_8: [u8; 8] = be(239);
+
+// `chunk` values that make the client misbehave instead of moving data
+// normally. Data it does move goes in chunks of 64 bytes.
+/// Input callbacks return `Err(CANCEL)`.
+const FAIL_INPUT: usize = 1000;
+/// Output callbacks return `Err(CANCEL)`.
+const FAIL_OUTPUT: usize = 1001;
+/// Input callbacks report one byte more than the sink moved.
+const OVERCOUNT_INPUT: usize = 1002;
+/// Output callbacks report zero bytes.
+const ZERO_OUTPUT: usize = 1003;
+
+static PKA_CASES: [PkaCase; 63] = [
+    PkaCase {
+        name: "ecc verify G",
+        op: TestOp::EccVerify,
+        a: &[],
+        b: &G,
+        c: &[],
+        chunk: 64,
+        expect: Ok(&[]),
+    },
+    PkaCase {
+        name: "ecc verify bad point",
+        op: TestOp::EccVerify,
+        a: &[],
+        b: &G_BAD,
+        c: &[],
+        chunk: 64,
+        expect: Err(ErrorCode::INVAL),
+    },
+    PkaCase {
+        name: "ecc 2*G",
+        op: TestOp::EccMul,
+        a: &K2,
+        b: &G,
+        c: &[],
+        chunk: 64,
+        expect: Ok(&G2),
+    },
+    PkaCase {
+        name: "ecc 3*G chunk 3",
+        op: TestOp::EccMul,
+        a: &K3,
+        b: &G,
+        c: &[],
+        chunk: 3,
+        expect: Ok(&G3),
+    },
+    PkaCase {
+        name: "ecc G+2G chunk 7",
+        op: TestOp::EccAdd,
+        a: &[],
+        b: &G,
+        c: &G2,
+        chunk: 7,
+        expect: Ok(&G3),
+    },
+    PkaCase {
+        name: "ecc G+G",
+        op: TestOp::EccAdd,
+        a: &[],
+        b: &G,
+        c: &G,
+        chunk: 64,
+        expect: Ok(&G2),
+    },
+    PkaCase {
+        name: "ecc zero count",
+        op: TestOp::EccMul,
+        a: &K2,
+        b: &G,
+        c: &[],
+        chunk: 0,
+        expect: Err(ErrorCode::SIZE),
+    },
+    PkaCase {
+        name: "math 200+100 mod 241",
+        op: TestOp::Math(SupportedOp::Addition, 4),
+        a: M241,
+        b: &[0, 0, 0, 200],
+        c: &[0, 0, 0, 100],
+        chunk: 64,
+        expect: Ok(&[0, 0, 0, 59]),
+    },
+    PkaCase {
+        name: "math 5-7 mod 241",
+        op: TestOp::Math(SupportedOp::Subtraction, 4),
+        a: M241,
+        b: &[0, 0, 0, 5],
+        c: &[0, 0, 0, 7],
+        chunk: 64,
+        expect: Ok(&[0, 0, 0, 239]),
+    },
+    PkaCase {
+        name: "math 200*100 mod 0xfffffffb chunk 1",
+        op: TestOp::Math(SupportedOp::Multiplication, 4),
+        a: &[0xff, 0xff, 0xff, 0xfb],
+        b: &[0, 0, 0, 200],
+        c: &[0, 0, 0, 100],
+        chunk: 1,
+        expect: Ok(&[0, 0, 0x4e, 0x20]),
+    },
+    PkaCase {
+        name: "math 3^-1 mod 241",
+        op: TestOp::Math(SupportedOp::Inverse, 4),
+        a: M241,
+        b: &[0, 0, 0, 3],
+        c: &[],
+        chunk: 64,
+        expect: Ok(&[0, 0, 0, 161]),
+    },
+    PkaCase {
+        name: "math 1000 mod 241",
+        op: TestOp::Math(SupportedOp::Modulus, 4),
+        a: M241,
+        b: &[0, 0, 0x03, 0xe8],
+        c: &[],
+        chunk: 64,
+        expect: Ok(&[0, 0, 0, 36]),
+    },
+    PkaCase {
+        name: "math mul even modulus",
+        op: TestOp::Math(SupportedOp::Multiplication, 4),
+        a: &[0, 0, 0, 240],
+        b: &[0, 0, 0, 2],
+        c: &[0, 0, 0, 3],
+        chunk: 64,
+        expect: Err(ErrorCode::INVAL),
+    },
+    PkaCase {
+        name: "math 5-byte add chunk 2",
+        op: TestOp::Math(SupportedOp::Addition, 5),
+        a: &[1, 0, 0, 0, 7],
+        b: &[0, 0xff, 0xff, 0xff, 0xff],
+        c: &[0, 0, 0, 0, 0x10],
+        chunk: 2,
+        expect: Ok(&[0, 0, 0, 0, 8]),
+    },
+    PkaCase {
+        name: "math zero count",
+        op: TestOp::Math(SupportedOp::Addition, 4),
+        a: M241,
+        b: &[0, 0, 0, 1],
+        c: &[0, 0, 0, 1],
+        chunk: 0,
+        expect: Err(ErrorCode::SIZE),
+    },
+    // ---- Modulus length cases ----
+    PkaCase {
+        name: "math 1-byte 200*100 mod 241",
+        op: TestOp::Math(SupportedOp::Multiplication, 1),
+        a: &[241],
+        b: &[200],
+        c: &[100],
+        chunk: 64,
+        expect: Ok(&[238]),
+    },
+    PkaCase {
+        name: "math 2*2 mod 3 (2-bit modulus)",
+        op: TestOp::Math(SupportedOp::Multiplication, 4),
+        a: &[0, 0, 0, 3],
+        b: &[0, 0, 0, 2],
+        c: &[0, 0, 0, 2],
+        chunk: 64,
+        expect: Ok(&[0, 0, 0, 1]),
+    },
+    PkaCase {
+        name: "math 5-byte (2^32-1)*2 mod 2^32+7",
+        op: TestOp::Math(SupportedOp::Multiplication, 5),
+        a: &[1, 0, 0, 0, 7],
+        b: &[0, 0xff, 0xff, 0xff, 0xff],
+        c: &[0, 0, 0, 0, 2],
+        chunk: 3,
+        expect: Ok(&[0, 0xff, 0xff, 0xff, 0xf7]),
+    },
+    PkaCase {
+        name: "math 8-byte 200*100 mod 241",
+        op: TestOp::Math(SupportedOp::Multiplication, 8),
+        a: &M241_8,
+        b: &V200_8,
+        c: &V100_8,
+        chunk: 64,
+        expect: Ok(&R238_8),
+    },
+    PkaCase {
+        name: "math 8-byte 200+100 mod 241",
+        op: TestOp::Math(SupportedOp::Addition, 8),
+        a: &M241_8,
+        b: &V200_8,
+        c: &V100_8,
+        chunk: 64,
+        expect: Ok(&R59_8),
+    },
+    PkaCase {
+        name: "math 8-byte 3^-1 mod 241",
+        op: TestOp::Math(SupportedOp::Inverse, 8),
+        a: &M241_8,
+        b: &V3_8,
+        c: &[],
+        chunk: 64,
+        expect: Ok(&R161_8),
+    },
+    PkaCase {
+        name: "math 8-byte 2^32 mod 241",
+        op: TestOp::Math(SupportedOp::Modulus, 8),
+        a: &M241_8,
+        b: &V2POW32_8,
+        c: &[],
+        chunk: 64,
+        expect: Ok(&R15_8),
+    },
+    PkaCase {
+        name: "math 32-byte 200*100 mod p256",
+        op: TestOp::Math(SupportedOp::Multiplication, 32),
+        a: &NistP256Constants::P,
+        b: &V200_32,
+        c: &V100_32,
+        chunk: 64,
+        expect: Ok(&R20000_32),
+    },
+    PkaCase {
+        name: "math zero modulus",
+        op: TestOp::Math(SupportedOp::Addition, 4),
+        a: &[0, 0, 0, 0],
+        b: &[0, 0, 0, 1],
+        c: &[0, 0, 0, 1],
+        chunk: 64,
+        expect: Err(ErrorCode::INVAL),
+    },
+    PkaCase {
+        name: "math 200*100 mod 241 chunk 1",
+        op: TestOp::Math(SupportedOp::Multiplication, 4),
+        a: M241,
+        b: &[0, 0, 0, 200],
+        c: &[0, 0, 0, 100],
+        chunk: 1,
+        expect: Ok(&[0, 0, 0, 238]),
+    }, // ---- ECC identities ----
+    PkaCase {
+        name: "ecc 1*G = G",
+        op: TestOp::EccMul,
+        a: &K1,
+        b: &G,
+        c: &[],
+        chunk: 64,
+        expect: Ok(&G),
+    },
+    PkaCase {
+        name: "ecc (n-1)*G = -G",
+        op: TestOp::EccMul,
+        a: &N_MINUS_1,
+        b: &G,
+        c: &[],
+        chunk: 64,
+        expect: Ok(&NEG_G),
+    },
+    PkaCase {
+        name: "ecc (n-2)*G = -2G",
+        op: TestOp::EccMul,
+        a: &N_MINUS_2,
+        b: &G,
+        c: &[],
+        chunk: 64,
+        expect: Ok(&NEG_G2),
+    },
+    PkaCase {
+        name: "ecc 2*G chunk 1",
+        op: TestOp::EccMul,
+        a: &K2,
+        b: &G,
+        c: &[],
+        chunk: 1,
+        expect: Ok(&G2),
+    },
+    PkaCase {
+        name: "ecc 3G + -G = 2G",
+        op: TestOp::EccAdd,
+        a: &[],
+        b: &G3,
+        c: &NEG_G,
+        chunk: 64,
+        expect: Ok(&G2),
+    },
+    PkaCase {
+        name: "ecc 2G + -G = G",
+        op: TestOp::EccAdd,
+        a: &[],
+        b: &G2,
+        c: &NEG_G,
+        chunk: 64,
+        expect: Ok(&G),
+    },
+    PkaCase {
+        name: "ecc 2G + G = 3G",
+        op: TestOp::EccAdd,
+        a: &[],
+        b: &G2,
+        c: &G,
+        chunk: 64,
+        expect: Ok(&G3),
+    },
+    PkaCase {
+        name: "ecc verify -G",
+        op: TestOp::EccVerify,
+        a: &[],
+        b: &NEG_G,
+        c: &[],
+        chunk: 64,
+        expect: Ok(&[]),
+    },
+    PkaCase {
+        name: "ecc verify 3G chunk 1",
+        op: TestOp::EccVerify,
+        a: &[],
+        b: &G3,
+        c: &[],
+        chunk: 1,
+        expect: Ok(&[]),
+    },
+    PkaCase {
+        name: "ecc verify (0, 0)",
+        op: TestOp::EccVerify,
+        a: &[],
+        b: &ZERO_POINT,
+        c: &[],
+        chunk: 64,
+        expect: Err(ErrorCode::INVAL),
+    },
+    // ---- ECC client misbehaviour ----
+    PkaCase {
+        name: "ecc input error",
+        op: TestOp::EccMul,
+        a: &K2,
+        b: &G,
+        c: &[],
+        chunk: FAIL_INPUT,
+        expect: Err(ErrorCode::CANCEL),
+    },
+    PkaCase {
+        name: "ecc output error",
+        op: TestOp::EccMul,
+        a: &K2,
+        b: &G,
+        c: &[],
+        chunk: FAIL_OUTPUT,
+        expect: Err(ErrorCode::CANCEL),
+    },
+    PkaCase {
+        name: "ecc input overcount",
+        op: TestOp::EccVerify,
+        a: &[],
+        b: &G,
+        c: &[],
+        chunk: OVERCOUNT_INPUT,
+        expect: Err(ErrorCode::SIZE),
+    },
+    PkaCase {
+        name: "ecc output zero count",
+        op: TestOp::EccMul,
+        a: &K2,
+        b: &G,
+        c: &[],
+        chunk: ZERO_OUTPUT,
+        expect: Err(ErrorCode::SIZE),
+    },
+    // ---- Math edge values ----
+    PkaCase {
+        name: "math 200+41 = m -> 0",
+        op: TestOp::Math(SupportedOp::Addition, 4),
+        a: M241,
+        b: &[0, 0, 0, 200],
+        c: &[0, 0, 0, 41],
+        chunk: 64,
+        expect: Ok(&[0, 0, 0, 0]),
+    },
+    PkaCase {
+        name: "math 240+0 -> 240",
+        op: TestOp::Math(SupportedOp::Addition, 4),
+        a: M241,
+        b: &[0, 0, 0, 240],
+        c: &[0, 0, 0, 0],
+        chunk: 64,
+        expect: Ok(&[0, 0, 0, 240]),
+    },
+    PkaCase {
+        name: "math 5-5 -> 0",
+        op: TestOp::Math(SupportedOp::Subtraction, 4),
+        a: M241,
+        b: &[0, 0, 0, 5],
+        c: &[0, 0, 0, 5],
+        chunk: 64,
+        expect: Ok(&[0, 0, 0, 0]),
+    },
+    PkaCase {
+        name: "math 8-byte 5-7 mod 241",
+        op: TestOp::Math(SupportedOp::Subtraction, 8),
+        a: &M241_8,
+        b: &V5_8,
+        c: &V7_8,
+        chunk: 64,
+        expect: Ok(&R239_8),
+    },
+    PkaCase {
+        name: "math 0*200 -> 0",
+        op: TestOp::Math(SupportedOp::Multiplication, 4),
+        a: M241,
+        b: &[0, 0, 0, 0],
+        c: &[0, 0, 0, 200],
+        chunk: 64,
+        expect: Ok(&[0, 0, 0, 0]),
+    },
+    PkaCase {
+        name: "math 1*200 -> 200",
+        op: TestOp::Math(SupportedOp::Multiplication, 4),
+        a: M241,
+        b: &[0, 0, 0, 1],
+        c: &[0, 0, 0, 200],
+        chunk: 64,
+        expect: Ok(&[0, 0, 0, 200]),
+    },
+    PkaCase {
+        name: "math 240*240 -> 1",
+        op: TestOp::Math(SupportedOp::Multiplication, 4),
+        a: M241,
+        b: &[0, 0, 0, 240],
+        c: &[0, 0, 0, 240],
+        chunk: 64,
+        expect: Ok(&[0, 0, 0, 1]),
+    },
+    PkaCase {
+        name: "math 32-byte (p-1)^2 mod p -> 1",
+        op: TestOp::Math(SupportedOp::Multiplication, 32),
+        a: &NistP256Constants::P,
+        b: &P_MINUS_1,
+        c: &P_MINUS_1,
+        chunk: 64,
+        expect: Ok(&R1_32),
+    },
+    PkaCase {
+        name: "math 32-byte (p-1)+(p-1) mod p",
+        op: TestOp::Math(SupportedOp::Addition, 32),
+        a: &NistP256Constants::P,
+        b: &P_MINUS_1,
+        c: &P_MINUS_1,
+        chunk: 64,
+        expect: Ok(&P_MINUS_2),
+    },
+    PkaCase {
+        name: "math 1^-1 -> 1",
+        op: TestOp::Math(SupportedOp::Inverse, 4),
+        a: M241,
+        b: &[0, 0, 0, 1],
+        c: &[],
+        chunk: 64,
+        expect: Ok(&[0, 0, 0, 1]),
+    },
+    PkaCase {
+        name: "math 240^-1 -> 240",
+        op: TestOp::Math(SupportedOp::Inverse, 4),
+        a: M241,
+        b: &[0, 0, 0, 240],
+        c: &[],
+        chunk: 64,
+        expect: Ok(&[0, 0, 0, 240]),
+    },
+    PkaCase {
+        name: "math 200 mod 241 -> 200",
+        op: TestOp::Math(SupportedOp::Modulus, 4),
+        a: M241,
+        b: &[0, 0, 0, 200],
+        c: &[],
+        chunk: 64,
+        expect: Ok(&[0, 0, 0, 200]),
+    },
+    PkaCase {
+        name: "math 241 mod 241 -> 0",
+        op: TestOp::Math(SupportedOp::Modulus, 4),
+        a: M241,
+        b: &[0, 0, 0, 241],
+        c: &[],
+        chunk: 64,
+        expect: Ok(&[0, 0, 0, 0]),
+    },
+    PkaCase {
+        name: "math 0xffffffff mod 241 chunk 3",
+        op: TestOp::Math(SupportedOp::Modulus, 4),
+        a: M241,
+        b: &[0xff, 0xff, 0xff, 0xff],
+        c: &[],
+        chunk: 3,
+        expect: Ok(&[0, 0, 0, 14]),
+    },
+    // ---- Math lengths and client misbehaviour ----
+    PkaCase {
+        name: "math length 0",
+        op: TestOp::Math(SupportedOp::Addition, 0),
+        a: &[],
+        b: &[],
+        c: &[],
+        chunk: 64,
+        expect: Err(ErrorCode::SIZE),
+    },
+    PkaCase {
+        name: "math length 521",
+        op: TestOp::Math(SupportedOp::Addition, 521),
+        a: &[],
+        b: &[],
+        c: &[],
+        chunk: 64,
+        expect: Err(ErrorCode::SIZE),
+    },
+    PkaCase {
+        name: "math input error",
+        op: TestOp::Math(SupportedOp::Addition, 4),
+        a: M241,
+        b: &[0, 0, 0, 1],
+        c: &[0, 0, 0, 1],
+        chunk: FAIL_INPUT,
+        expect: Err(ErrorCode::CANCEL),
+    },
+    PkaCase {
+        name: "math output error",
+        op: TestOp::Math(SupportedOp::Addition, 4),
+        a: M241,
+        b: &[0, 0, 0, 1],
+        c: &[0, 0, 0, 1],
+        chunk: FAIL_OUTPUT,
+        expect: Err(ErrorCode::CANCEL),
+    },
+    PkaCase {
+        name: "math input overcount",
+        op: TestOp::Math(SupportedOp::Addition, 4),
+        a: M241,
+        b: &[0, 0, 0, 1],
+        c: &[0, 0, 0, 1],
+        chunk: OVERCOUNT_INPUT,
+        expect: Err(ErrorCode::SIZE),
+    },
+    PkaCase {
+        name: "math output zero count",
+        op: TestOp::Math(SupportedOp::Multiplication, 4),
+        a: M241,
+        b: &[0, 0, 0, 2],
+        c: &[0, 0, 0, 3],
+        chunk: ZERO_OUTPUT,
+        expect: Err(ErrorCode::SIZE),
+    },
+    // ---- No inverse: the HIL requires INVAL (last, as the driver may not handle it yet) ----
+    PkaCase {
+        name: "math 0^-1 mod 241 chunk 1 (no inverse)",
+        op: TestOp::Math(SupportedOp::Inverse, 4),
+        a: M241,
+        b: &[0, 0, 0, 0],
+        c: &[],
+        chunk: 1,
+        expect: Err(ErrorCode::INVAL),
+    },
+    PkaCase {
+        name: "math 8-byte 0^-1 mod 241 (no inverse)",
+        op: TestOp::Math(SupportedOp::Inverse, 8),
+        a: &M241_8,
+        b: &[0; 8],
+        c: &[],
+        chunk: 64,
+        expect: Err(ErrorCode::INVAL),
+    },
+    PkaCase {
+        name: "math 32-byte 0^-1 mod p (no inverse)",
+        op: TestOp::Math(SupportedOp::Inverse, 32),
+        a: &NistP256Constants::P,
+        b: &[0; 32],
+        c: &[],
+        chunk: 64,
+        expect: Err(ErrorCode::INVAL),
+    },
+    PkaCase {
+        name: "math 0^-1 mod 241 (no inverse)",
+        op: TestOp::Math(SupportedOp::Inverse, 4),
+        a: M241,
+        b: &[0, 0, 0, 0],
+        c: &[],
+        chunk: 64,
+        expect: Err(ErrorCode::INVAL),
+    },
+];
+
+/// Runs [`PKA_CASES`] one after another, printing each result.
+struct PkaTest {
+    pka: &'static Pka<'static>,
+    index: Cell<usize>,
+    /// Read positions in `a`, `b` and `c` of the current case.
+    pos: [Cell<usize>; 3],
+    out: [Cell<u8>; 64],
+    out_pos: Cell<usize>,
+    passed: Cell<usize>,
+}
+
+impl PkaTest {
+    fn new(pka: &'static Pka<'static>) -> Self {
+        PkaTest {
+            pka,
+            index: Cell::new(0),
+            pos: [const { Cell::new(0) }; 3],
+            out: [const { Cell::new(0) }; 64],
+            out_pos: Cell::new(0),
+            passed: Cell::new(0),
+        }
+    }
+
+    fn case(&self) -> &'static PkaCase {
+        &PKA_CASES[self.index.get()]
+    }
+
+    fn start(&self) {
+        self.run_from(0);
+        // The first case is now pending, so a second request must be refused.
+        let busy = EccCrypto::scalar_multiplication(self.pka);
+        debug!(
+            "PKA test busy: {}",
+            if busy == Err(ErrorCode::BUSY) {
+                "PASS"
+            } else {
+                "FAIL"
+            }
+        );
+    }
+
+    fn run_from(&self, mut i: usize) {
+        while let Some(case) = PKA_CASES.get(i) {
+            self.index.set(i);
+            self.pos.iter().for_each(|p| p.set(0));
+            self.out.iter().for_each(|b| b.set(0));
+            self.out_pos.set(0);
+            let started = match case.op {
+                TestOp::EccAdd => EccCrypto::point_addition(self.pka),
+                TestOp::EccMul => EccCrypto::scalar_multiplication(self.pka),
+                TestOp::EccVerify => VerifyEccPoint::verify_point(self.pka),
+                TestOp::Math(op, len) => ModularArithmetic::start_computation(self.pka, len, op),
+            };
+            match started {
+                Ok(()) => return,
+                Err(e) => self.check(Err(e)),
+            }
+            i += 1;
+        }
+        debug!(
+            "PKA tests: {}/{} passed",
+            self.passed.get(),
+            PKA_CASES.len()
+        );
+    }
+
+    fn check(&self, result: Result<(), ErrorCode>) {
+        let case = self.case();
+        let ok = match (case.expect, result) {
+            (Ok(want), Ok(())) => {
+                self.out_pos.get() == want.len()
+                    && self.out.iter().zip(want).all(|(got, &w)| got.get() == w)
+            }
+            (Err(want), Err(got)) => want == got,
+            _ => false,
+        };
+        if ok {
+            self.passed.set(self.passed.get() + 1);
+            debug!("PKA test {}: PASS", case.name);
+        } else {
+            let mut got = [0u8; 64];
+            self.out
+                .iter()
+                .zip(&mut got)
+                .for_each(|(c, g)| *g = c.get());
+            debug!(
+                "PKA test {}: FAIL ({:?}, out {:02x?})",
+                case.name,
+                result,
+                &got[..self.out_pos.get()]
+            );
+        }
+    }
+
+    fn feed(
+        &self,
+        slot: usize,
+        data: &[u8],
+        read: impl FnOnce(&[u8]) -> usize,
+    ) -> Result<usize, ErrorCode> {
+        let chunk = self.case().chunk;
+        if chunk == FAIL_INPUT {
+            return Err(ErrorCode::CANCEL);
+        }
+        let pos = &self.pos[slot];
+        let start = pos.get();
+        let step = if chunk >= FAIL_INPUT { 64 } else { chunk };
+        let end = (start + step).min(data.len());
+        let n = read(&data[start..end]);
+        pos.set(start + n);
+        Ok(if chunk == OVERCOUNT_INPUT { n + 1 } else { n })
+    }
+
+    fn drain(&self, write: impl FnOnce(&[Cell<u8>]) -> usize) -> Result<usize, ErrorCode> {
+        let chunk = self.case().chunk;
+        match chunk {
+            FAIL_OUTPUT => return Err(ErrorCode::CANCEL),
+            ZERO_OUTPUT => return Ok(0),
+            _ => {}
+        }
+        let start = self.out_pos.get();
+        let step = if chunk >= FAIL_INPUT { 64 } else { chunk };
+        let end = (start + step).min(self.out.len());
+        let n = write(&self.out[start..end]);
+        self.out_pos.set(start + n);
+        Ok(n)
+    }
+
+    fn done(&self, result: Result<(), ErrorCode>) {
+        self.check(result);
+        self.run_from(self.index.get() + 1);
+    }
+}
+
+impl EccClient<P_256_P_SIZE, NistP256Constants, Pka<'static>> for PkaTest {
+    fn read_scalar(&self, sink: &Pka<'static>) -> Result<usize, ErrorCode> {
+        self.feed(0, self.case().a, |d| EccSink::read(sink, d))
+    }
+    fn read_point(&self, sink: &Pka<'static>) -> Result<usize, ErrorCode> {
+        self.feed(1, self.case().b, |d| EccSink::read(sink, d))
+    }
+    fn read_second_point(&self, sink: &Pka<'static>) -> Result<usize, ErrorCode> {
+        self.feed(2, self.case().c, |d| EccSink::read(sink, d))
+    }
+    fn write_point(&self, sink: &Pka<'static>) -> Result<usize, ErrorCode> {
+        self.drain(|d| EccSink::write(sink, d))
+    }
+    fn operation_done(&self, result: Result<(), ErrorCode>) {
+        self.done(result);
+    }
+}
+
+impl MathClient<SupportedOp, Pka<'static>> for PkaTest {
+    fn read_modulus(&self, sink: &Pka<'static>) -> Result<usize, ErrorCode> {
+        self.feed(0, self.case().a, |d| MathSink::read(sink, d))
+    }
+    fn read_number(&self, sink: &Pka<'static>) -> Result<usize, ErrorCode> {
+        self.feed(1, self.case().b, |d| MathSink::read(sink, d))
+    }
+    fn read_second_number(&self, sink: &Pka<'static>) -> Result<usize, ErrorCode> {
+        self.feed(2, self.case().c, |d| MathSink::read(sink, d))
+    }
+    fn write_number(&self, sink: &Pka<'static>) -> Result<usize, ErrorCode> {
+        self.drain(|d| MathSink::write(sink, d))
+    }
+    fn computation_completed(&self, result: Result<(), ErrorCode>) {
+        self.done(result);
+    }
+}
 
 extern "C" {
     static _sappmem: u8;
     static _eappmem: u8;
 }
 
-const NUM_PROCS: usize = 4;
+const NUM_PROCS: usize = 0;
 
 type GpioHw = stm32u545::gpio::Pin<'static>;
 type ChipHw =
@@ -629,6 +1554,12 @@ unsafe fn start() -> (
         resources.chip.put(chip);
     });
 
+    // PKA tests: results are printed from the kernel loop.
+    let pka_test = static_init!(PkaTest, PkaTest::new(&periphs.pka));
+    EccCrypto::set_client(&periphs.pka, pka_test);
+    ModularArithmetic::set_client(&periphs.pka, pka_test);
+    pka_test.start();
+
     // Symbols for linker
     extern "C" {
         /// Beginning of the ROM region containing app images.
@@ -679,7 +1610,7 @@ pub unsafe fn main() {
 
     let (board_kernel, platform, chip) = start();
 
-    // debug!("Initialization complete. Entering main loop");
+    debug!("Initialization complete. Entering main loop");
 
     // Hand over control to the Tock Kernel Loop
     board_kernel.kernel_loop::<NucleoU545RE, ChipHw, { NUM_PROCS as u8 }>(

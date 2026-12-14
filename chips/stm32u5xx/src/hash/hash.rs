@@ -297,7 +297,7 @@ impl Hash<'_> {
     /// Load data into the accelerator.
     ///
     /// Handles both DMA and Direct Stream operations.
-
+    ///
     /// Write data using CPU.
     ///
     /// Usually writes only words into the accelerator.

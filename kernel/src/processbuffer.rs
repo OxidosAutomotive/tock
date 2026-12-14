@@ -859,6 +859,26 @@ impl ReadByte for ReadableProcessByte {
     }
 }
 
+pub trait WriteByte {
+    fn write_byte(&self, byte: u8);
+
+    #[inline]
+    fn copy_from(dst: &[Self], src: &[u8])
+    where
+        Self: Sized,
+    {
+        for (d, &s) in dst.iter().zip(src) {
+            d.write_byte(s);
+        }
+    }
+}
+
+impl WriteByte for Cell<u8> {
+    #[inline(always)]
+    fn write_byte(&self, byte: u8) {
+        self.set(byte);
+    }
+}
 /// Readable and accessible slice of memory of a process buffer.
 ///
 ///
@@ -901,12 +921,6 @@ impl<'a> From<&'a mut [u8]> for &'a ReadableProcessSlice {
         // the same. This also extends the mutable lifetime of the buffer, so
         // aliasing rules are thus maintained properly.
         unsafe { core::mem::transmute(val) }
-    }
-}
-
-impl<'a> Into<&'a [u8]> for &'a ReadableProcessSlice {
-    fn into(self) -> &'a [u8] {
-        unsafe { core::mem::transmute(self) }
     }
 }
 
