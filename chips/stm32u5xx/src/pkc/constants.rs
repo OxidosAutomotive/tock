@@ -6,10 +6,11 @@ use kernel::{
     hil::crypto::modular_arithmetic::{
         OpAddition, OpInverse, OpModulo, OpMultiplication, OpSubtraction,
     },
-    utilities::{
-        StaticRef,
-        registers::{ReadOnly, ReadWrite, WriteOnly, register_bitfields, register_structs},
-    },
+    utilities::StaticRef,
+};
+use tock_registers_v0::{
+    register_bitfields, register_structs,
+    registers::{ReadOnly, ReadWrite, WriteOnly},
 };
 
 register_structs! {
