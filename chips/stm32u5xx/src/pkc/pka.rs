@@ -3,6 +3,7 @@
 // Copyright OxidOS Automotive 2026.
 
 use core::cell::Cell;
+use core::ops::Range;
 
 use kernel::ErrorCode;
 use kernel::deferred_call::{DeferredCall, DeferredCallClient};
@@ -10,11 +11,12 @@ use kernel::hil::crypto::ecc::ecc_constants::{Curve, NistP256Constants, P_256_P_
 use kernel::hil::crypto::ecc::ecc_math::{EccClient, EccCrypto, EccSink, VerifyEccPoint};
 use kernel::hil::crypto::modular_arithmetic::{MathClient, MathSink, ModularArithmetic};
 use kernel::hil::public_key_crypto::rsa_math::{Client, RsaCryptoBase};
-use kernel::processbuffer::{ReadByte, WriteBytes};
+use kernel::hil::crypto::{ReadByte, WriteByte};
 use kernel::utilities::StaticRef;
 use kernel::utilities::cells::{OptionalCell, TakeCell};
-use kernel::utilities::registers::FieldValue;
-use kernel::utilities::registers::interfaces::{ReadWriteable, Readable, Writeable};
+use tock_registers_v0::fields::FieldValue;
+use tock_registers_v0::interfaces::{ReadWriteable, Readable, Writeable};
+use tock_registers_v0::registers::ReadWrite;
 
 use crate::pkc::constants::{
     ARITH_OP1_IDX, ARITH_OP2_IDX, ARITH_RESULT_IDX, CLRFR, CR, ECC_A_ABS_IDX, ECC_A_SIGN_IDX,
@@ -34,104 +36,124 @@ use crate::pkc::constants::{
 /// `ARITH_OP2` at 0xC68 ends where `ARITH_RESULT` at 0xE78 begins).
 const MATH_MAX_LEN: usize = 520;
 
+const P: usize = P_256_P_SIZE;
+
 /// A P-256 coordinate or scalar, big-endian.
-type P256Bytes = [u8; P_256_P_SIZE];
+type P256Bytes = [u8; P];
 
 /// The ECC client type this driver serves.
-type P256Client<'a> = dyn EccClient<P_256_P_SIZE, NistP256Constants, Pka<'a>> + 'a;
+type P256Client<'a> = dyn EccClient<P, NistP256Constants, Pka<'a>> + 'a;
 
 /// The math client type this driver serves.
 type PkaMathClient<'a> = dyn MathClient<SupportedOp, Pka<'a>> + 'a;
+
+/// Step of an ECC or math operation.
+#[derive(Copy, Clone, Debug, PartialEq)]
+enum Phase {
+    /// Reading the operation's `n`th client input into PKA RAM.
+    Load(u8),
+    /// The PKA runs the operation's `n`th hardware pass.
+    Run(u8),
+    /// Delivering the result to the client.
+    Deliver,
+}
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 enum State {
     Idle,
     Rsa,
-    ScalarMul,
-    PointAddition,
-    ProjToAffinePass1,
-    ProjToAffinePass2,
-    ProjToAffinePass3,
-    VerifyPoint,
-    MathAddition,
-    MathSubtraction,
-    MathInvert,
-    MathComputeR2,
-    MathComputeAR,
-    MathComputeAB,
-    MathModulus,
+    ScalarMul(Phase),
+    /// Pass 0 adds; passes 1 to 3 convert the sum from projective to affine.
+    PointAddition(Phase),
+    VerifyPoint(Phase),
+    /// Multiplication runs three Montgomery passes: R^2 mod m, A*R, then A*B.
+    Math(SupportedOp, Phase),
 }
 
-/// Which data to move with a client, and through which callback.
-#[derive(Copy, Clone)]
-enum Transfer {
-    /// [`MathClient::read_modulus`]
-    Modulus,
-    /// [`MathClient::read_number`]
-    First,
-    /// [`MathClient::read_second_number`]
-    Second,
-    /// [`MathClient::write_number`]
-    Result,
-    /// [`EccClient::read_scalar`]
-    Scalar,
-    /// [`EccClient::read_point`]
-    Point,
-    /// [`EccClient::read_second_point`]
-    SecondPoint,
-    /// [`EccClient::write_point`]
-    ResultPoint,
-}
-
-impl Transfer {
-    /// Whether data goes from the driver to the client.
-    fn is_output(self) -> bool {
-        matches!(self, Transfer::Result | Transfer::ResultPoint)
-    }
-}
-
-/// Which RAM the sink moves bytes to or from.
-///
-/// The data is split evenly over the first `slot_count` entries of `slots`,
-/// each a RAM slot holding a `len`-byte big-endian number. `pos` counts the
-/// bytes moved so far. `output` selects the direction: only `squeeze` moves
-/// output, only `absorb` moves input. When nothing is being moved, `total()`
-/// is zero and the sink moves nothing.
-#[derive(Copy, Clone)]
-struct Stream {
-    slots: [usize; 2],
-    slot_count: usize,
-    len: usize,
-    pos: usize,
-    output: bool,
-}
-
-impl Stream {
-    const IDLE: Stream = Stream {
-        slots: [0; 2],
-        slot_count: 0,
-        len: 0,
-        pos: 0,
-        output: false,
-    };
-
-    fn total(&self) -> usize {
-        self.slot_count * self.len
-    }
-
-    /// Bytes left to move in the direction `output` selects.
-    fn remaining(&self, output: bool) -> usize {
-        if self.output == output {
-            self.total() - self.pos
-        } else {
-            0
+impl State {
+    /// Phase of the ECC or math operation, if this is one.
+    fn phase(self) -> Option<Phase> {
+        match self {
+            State::ScalarMul(p)
+            | State::PointAddition(p)
+            | State::VerifyPoint(p)
+            | State::Math(_, p) => Some(p),
+            State::Idle | State::Rsa => None,
         }
     }
 
-    /// RAM word holding the byte at `pos`, and that byte's bit offset in it.
-    fn locate(&self) -> (usize, usize) {
-        let sig = self.len - 1 - self.pos % self.len;
-        (self.slots[self.pos / self.len] + sig / 4, 8 * (sig % 4))
+    /// RAM slots and number length of the data moving with the client in this
+    /// state, for math numbers of `math_len` bytes: one slot for a number, two (`x`, `y`) for a point.
+    fn io(self, math_len: usize) -> Option<(&'static [usize], usize)> {
+        let m = math_len;
+        match self {
+            State::ScalarMul(Phase::Load(0)) => Some((&[ECC_MUL_K_IDX], P)),
+            State::ScalarMul(Phase::Load(_)) => Some((&[ECC_MUL_IN_X_IDX, ECC_MUL_IN_Y_IDX], P)),
+            State::PointAddition(Phase::Load(0)) => {
+                Some((&[ECC_ADD_PT1_X_IDX, ECC_ADD_PT1_Y_IDX], P))
+            }
+            State::PointAddition(Phase::Load(_)) => {
+                Some((&[ECC_ADD_PT2_X_IDX, ECC_ADD_PT2_Y_IDX], P))
+            }
+            State::VerifyPoint(Phase::Load(_)) => Some((&[FPCHECK_X_IDX, FPCHECK_Y_IDX], P)),
+            State::ScalarMul(Phase::Deliver) | State::PointAddition(Phase::Deliver) => {
+                Some((&[ECC_OUT_X_IDX, ECC_OUT_Y_IDX], P))
+            }
+
+            State::Math(
+                SupportedOp::Addition | SupportedOp::Subtraction | SupportedOp::Multiplication,
+                Phase::Load(0),
+            ) => Some((&[MODULUS_IDX], m)),
+            State::Math(SupportedOp::Inverse | SupportedOp::Modulus, Phase::Load(0)) => {
+                Some((&[INV_RED_MODULUS_IDX], m))
+            }
+            // Multiplication puts A next to R^2, then B next to A*R.
+            State::Math(SupportedOp::Multiplication, Phase::Load(1)) => Some((&[ARITH_OP2_IDX], m)),
+            State::Math(SupportedOp::Multiplication, Phase::Load(_)) => Some((&[ARITH_OP1_IDX], m)),
+            State::Math(_, Phase::Load(1)) => Some((&[ARITH_OP1_IDX], m)),
+            State::Math(_, Phase::Load(_)) => Some((&[ARITH_OP2_IDX], m)),
+            State::Math(_, Phase::Deliver) => Some((&[ARITH_RESULT_IDX], m)),
+
+            _ => None,
+        }
+    }
+
+    /// The state after the current step has finished successfully.
+    fn next(self) -> State {
+        match self {
+            State::ScalarMul(Phase::Load(0)) => State::ScalarMul(Phase::Load(1)),
+            State::ScalarMul(Phase::Load(_)) => State::ScalarMul(Phase::Run(0)),
+            State::ScalarMul(Phase::Run(_)) => State::ScalarMul(Phase::Deliver),
+
+            State::PointAddition(Phase::Load(0)) => State::PointAddition(Phase::Load(1)),
+            State::PointAddition(Phase::Load(_)) => State::PointAddition(Phase::Run(0)),
+            State::PointAddition(Phase::Run(n)) if n < 3 => State::PointAddition(Phase::Run(n + 1)),
+            State::PointAddition(Phase::Run(_)) => State::PointAddition(Phase::Deliver),
+
+            State::VerifyPoint(Phase::Load(_)) => State::VerifyPoint(Phase::Run(0)),
+            State::VerifyPoint(Phase::Run(_)) => State::VerifyPoint(Phase::Deliver),
+
+            // Multiplication loads one input before each pass.
+            State::Math(SupportedOp::Multiplication, Phase::Load(n)) => {
+                State::Math(SupportedOp::Multiplication, Phase::Run(n))
+            }
+            State::Math(SupportedOp::Multiplication, Phase::Run(n)) if n < 2 => {
+                State::Math(SupportedOp::Multiplication, Phase::Load(n + 1))
+            }
+            // Addition and subtraction take a modulus and two operands, the
+            // others a modulus and one.
+            State::Math(
+                op @ (SupportedOp::Addition | SupportedOp::Subtraction),
+                Phase::Load(n),
+            ) if n < 2 => State::Math(op, Phase::Load(n + 1)),
+            State::Math(op @ (SupportedOp::Inverse | SupportedOp::Modulus), Phase::Load(0)) => {
+                State::Math(op, Phase::Load(1))
+            }
+            State::Math(op, Phase::Load(_)) => State::Math(op, Phase::Run(0)),
+            State::Math(op, Phase::Run(_)) => State::Math(op, Phase::Deliver),
+
+            _ => State::Idle,
+        }
     }
 }
 
@@ -150,8 +172,8 @@ pub struct Pka<'a> {
     result: TakeCell<'static, [u8]>,
 
     math_len: Cell<usize>,
-    /// RAM the data currently moving with a client goes to or comes from.
-    stream: Cell<Stream>,
+    /// Bytes of the current client input or output moved so far.
+    pos: Cell<usize>,
     /// x coordinate of a point addition, kept between projective-to-affine passes.
     ecc_x: Cell<P256Bytes>,
 
@@ -175,8 +197,8 @@ impl<'a> Pka<'a> {
             result: TakeCell::empty(),
 
             math_len: Cell::new(0),
-            stream: Cell::new(Stream::IDLE),
-            ecc_x: Cell::new([0; P_256_P_SIZE]),
+            pos: Cell::new(0),
+            ecc_x: Cell::new([0; P]),
 
             state: Cell::new(State::Idle),
         }
@@ -229,7 +251,8 @@ impl<'a> Pka<'a> {
         // Every operation starts from zeroed RAM. Slots are shared between
         // modes, and the PKA reads the zero words after each operand, so
         // leftovers from an earlier (possibly longer) number would corrupt
-        // the operands written by `write_slice`, which writes no terminators.
+        // the operands written by `write_slice` and the sink, which write no
+        // terminators.
         self.clear_ram();
         Ok(())
     }
@@ -245,168 +268,8 @@ impl<'a> Pka<'a> {
         self.registers.cr.modify(CR::START::SET);
     }
 
-    /// Starts `mode` if all inputs loaded, otherwise ends the operation with
-    /// their error through `abort` (`math_done` or `ecc_done`).
-    fn start_or_abort(
-        &self,
-        loaded: Result<(), ErrorCode>,
-        mode: FieldValue<u32, CR::Register>,
-        abort: fn(&Self, Result<(), ErrorCode>),
-    ) {
-        match loaded {
-            Ok(()) => self.start_operation(mode),
-            Err(e) => abort(self, Err(e)),
-        }
-    }
-
-    // ---- Client data movement -----------------------------------------------
-    //
-    // PKA RAM holds numbers least significant word first, each word a native
-    // u32. The HILs stream numbers big-endian, most significant byte first. A
-    // byte at position `pos` of a `len`-byte number has significance
-    // `s = len - 1 - pos`, so it lives in word `slot + s / 4` at bit offset
-    // `8 * (s % 4)`. Bytes go straight between the client's buffers and PKA
-    // RAM, in both directions, with no staging buffer, for any `len`.
-
-    /// Zeroes the RAM slot for a `len`-byte number at `idx`, including the two
-    /// zero words the PKA expects after every operand.
-    fn clear_operand(&self, idx: usize, len: usize) {
-        for cell in &self.registers.ram[idx..idx + len.div_ceil(4) + 2] {
-            cell.set(0);
-        }
-    }
-
-    /// ORs `bits` into a RAM word of a slot cleared by `clear_operand`.
-    fn or_ram_word(&self, idx: usize, bits: u32) {
-        let cell = &self.registers.ram[idx];
-        cell.set(cell.get() | bits);
-    }
-
-    /// Calls the client callback for `transfer`, with this driver as the
-    /// sink. Returns the byte count the client reports.
-    fn request(&self, transfer: Transfer) -> Result<usize, ErrorCode> {
-        match transfer {
-            Transfer::Modulus | Transfer::First | Transfer::Second | Transfer::Result => {
-                let client = self.math_client.get().ok_or(ErrorCode::FAIL)?;
-                match transfer {
-                    Transfer::Modulus => client.read_modulus(self),
-                    Transfer::First => client.read_number(self),
-                    Transfer::Second => client.read_second_number(self),
-                    _ => client.write_number(self),
-                }
-            }
-            Transfer::Scalar | Transfer::Point | Transfer::SecondPoint | Transfer::ResultPoint => {
-                let client = self.ecc_client.get().ok_or(ErrorCode::FAIL)?;
-                match transfer {
-                    Transfer::Scalar => client.read_scalar(self),
-                    Transfer::Point => client.read_point(self),
-                    Transfer::SecondPoint => client.read_second_point(self),
-                    _ => client.write_point(self),
-                }
-            }
-        }
-    }
-
-    /// Writes a prefix of `data` into the RAM slots of the current input
-    /// [`Stream`].
-    ///
-    /// Bytes are assembled into words, so each RAM word is read and written
-    /// once per call rather than once per byte.
-    fn absorb_input<B: ReadByte>(&self, data: &[B]) -> usize {
-        let mut stream = self.stream.get();
-        let n = data.len().min(stream.remaining(false));
-        // (RAM word index, bits gathered for it so far)
-        let mut pending: Option<(usize, u32)> = None;
-        for byte in &data[..n] {
-            let (word, shift) = stream.locate();
-            let bits = u32::from(byte.read_byte()) << shift;
-            pending = match pending {
-                Some((w, acc)) if w == word => Some((w, acc | bits)),
-                Some((w, acc)) => {
-                    self.or_ram_word(w, acc);
-                    Some((word, bits))
-                }
-                None => Some((word, bits)),
-            };
-            stream.pos += 1;
-        }
-        if let Some((w, acc)) = pending {
-            self.or_ram_word(w, acc);
-        }
-        self.stream.set(stream);
-        n
-    }
-
-    /// Fills a prefix of `dest` from the RAM slots of the current output
-    /// [`Stream`].
-    ///
-    /// Each RAM word is read once per call rather than once per byte.
-    fn squeeze_output<D: WriteBytes>(&self, mut dest: D) -> usize {
-        let mut stream = self.stream.get();
-        let n = dest.len().min(stream.remaining(true));
-        // (RAM word index, its value)
-        let mut cached: Option<(usize, u32)> = None;
-        for i in 0..n {
-            let (word, shift) = stream.locate();
-            let value = match cached {
-                Some((w, v)) if w == word => v,
-                _ => {
-                    let v = self.registers.ram[word].get();
-                    cached = Some((word, v));
-                    v
-                }
-            };
-            dest.write_byte(i, (value >> shift) as u8);
-            stream.pos += 1;
-        }
-        self.stream.set(stream);
-        n
-    }
-
-    /// Moves one client input or output between the client and PKA RAM.
-    ///
-    /// The data is split evenly over `slots`, each holding a `len`-byte
-    /// big-endian number: a scalar, math operand or math result uses one
-    /// slot, a point `x || y` uses two. Input slots are cleared first.
-    ///
-    /// The client offers all of its remaining bytes or space, so a conforming
-    /// client is usually served in one callback; the loop also accepts data
-    /// split over several. A callback whose count is zero, or differs from
-    /// what the sink moved, aborts with `SIZE`.
-    fn transfer(&self, transfer: Transfer, slots: &[usize], len: usize) -> Result<(), ErrorCode> {
-        let mut stream = Stream {
-            slot_count: slots.len(),
-            len,
-            output: transfer.is_output(),
-            ..Stream::IDLE
-        };
-        for (dst, &slot) in stream.slots.iter_mut().zip(slots) {
-            if !stream.output {
-                self.clear_operand(slot, len);
-            }
-            *dst = slot;
-        }
-        self.stream.set(stream);
-
-        let result = loop {
-            let before = self.stream.get().pos;
-            if before == stream.total() {
-                break Ok(());
-            }
-            match self.request(transfer) {
-                Ok(n) if n != 0 && n == self.stream.get().pos - before => {}
-                Ok(_) => break Err(ErrorCode::SIZE),
-                Err(e) => break Err(e),
-            }
-        };
-        self.stream.set(Stream::IDLE);
-        result
-    }
-
-    // ---- Elliptic curves ----------------------------------------------------
-
     fn load_p256_parameters(&self) {
-        let bits = (P_256_P_SIZE as u32) << 3;
+        let bits = (P as u32) << 3;
         self.set_len(ECC_N_LEN_BITS_IDX, bits);
         self.set_len(ECC_P_LEN_BITS_IDX, bits);
         self.set_len(ECC_A_SIGN_IDX, 0);
@@ -417,11 +280,6 @@ impl<'a> Pka<'a> {
         self.write_slice(ECC_P_R2_IDX, &P256_R2_MOD_P);
         self.write_slice(ECC_P_IDX, &NistP256Constants::P);
         self.write_slice(ECC_ADD_P_IDX, &NistP256Constants::P);
-    }
-
-    /// Streams a point (`x || y`) from the ECC client into two RAM slots.
-    fn load_point(&self, input: Transfer, x_idx: usize, y_idx: usize) -> Result<(), ErrorCode> {
-        self.transfer(input, &[x_idx, y_idx], P_256_P_SIZE)
     }
 
     /// Accepts an ECC request: inputs are read from the deferred call.
@@ -436,61 +294,33 @@ impl<'a> Pka<'a> {
         Ok(())
     }
 
-    fn start_projective_to_affine(&self) {
-        self.start_operation(CR::MODE::ECCProjectiveToAffine);
-    }
-
-    fn feed_affine_to_projective(&self) -> (P256Bytes, P256Bytes) {
-        let mut x = [0u8; P_256_P_SIZE];
-        let mut y = [0u8; P_256_P_SIZE];
-
+    /// Copies a projective-to-affine result back in as the next pass's input.
+    fn feed_affine_to_projective(&self) -> P256Bytes {
+        let mut x = [0u8; P];
+        let mut y = [0u8; P];
         self.read_slice(ECC_OUT_X_IDX, &mut x);
         self.read_slice(ECC_OUT_Y_IDX, &mut y);
         self.write_slice(ECC_ADD_OUT_X_IDX, &x);
         self.write_slice(ECC_ADD_OUT_Y_IDX, &y);
-
-        (x, y)
+        x
     }
 
-    /// Streams the resulting point from `ECC_OUT_X || ECC_OUT_Y` to the ECC
-    /// client through [`EccClient::write_point`].
-    fn deliver_point(&self) -> Result<(), ErrorCode> {
-        self.transfer(
-            Transfer::ResultPoint,
-            &[ECC_OUT_X_IDX, ECC_OUT_Y_IDX],
-            P_256_P_SIZE,
-        )
-    }
-
-    /// Ends the current ECC operation with exactly one completion callback.
-    ///
-    /// PKA RAM is wiped first: it holds the scalar, which may be secret.
-    fn ecc_done(&self, result: Result<(), ErrorCode>) {
-        self.clear_ram();
-        self.state.set(State::Idle);
-        self.ecc_client.map(|client| client.operation_done(result));
-    }
-
-    // ---- Modular arithmetic -------------------------------------------------
-
-    /// Streams one math operand into the RAM slot at `idx`.
-    fn load_operand(&self, idx: usize, input: Transfer) -> Result<(), ErrorCode> {
-        self.transfer(input, &[idx], self.math_len.get())
-    }
-
-    /// Rejects an even modulus, which Montgomery multiplication cannot use.
-    fn check_odd_modulus(&self) -> Result<(), ErrorCode> {
-        // The least significant byte is in the lowest bits of the first word.
-        if self.registers.ram[MODULUS_IDX].get() & 1 == 1 {
-            Ok(())
-        } else {
-            Err(ErrorCode::INVAL)
+    /// Zeroes the RAM slot for a `len`-byte number at `idx`, including the two
+    /// zero words the PKA expects after every operand.
+    fn clear_operand(&self, idx: usize, len: usize) {
+        for cell in &self.registers.ram[idx..idx + len.div_ceil(4) + 2] {
+            cell.set(0);
         }
     }
 
-    /// Copies a `math_len`-byte number between RAM slots and terminates it.
+    /// Copies a Montgomery result of a `math_len`-byte modulus between RAM
+    /// slots and terminates it.
+    ///
+    /// One word more than `math_len` covers is copied: the PKA does not
+    /// always reduce these results fully, so they can be up to one bit longer
+    /// than the modulus.
     fn copy_operand(&self, from: usize, to: usize) {
-        let words = self.math_len.get().div_ceil(4);
+        let words = self.math_len.get().div_ceil(4) + 1;
         for i in 0..words {
             let word = self.registers.ram[from + i].get();
             self.registers.ram[to + i].set(word);
@@ -499,20 +329,278 @@ impl<'a> Pka<'a> {
         self.registers.ram[to + words + 1].set(0);
     }
 
-    /// Streams the result from `ARITH_RESULT` to the math client through
-    /// [`MathClient::write_number`].
-    fn deliver_result(&self) -> Result<(), ErrorCode> {
-        self.transfer(Transfer::Result, &[ARITH_RESULT_IDX], self.math_len.get())
+    // ---- Client data ----------------------------------------------------------
+    //
+    // PKA RAM holds numbers least significant word first, each word a native
+    // `u32`, while clients see them big-endian. The byte at stream position
+    // `at` of a `len`-byte number has significance `s = len - 1 - at % len`,
+    // so it lives in word `slot + s / 4`, at big-endian byte `3 - s % 4` of
+    // that word.
+
+    /// Calls the client data callback for the current state, with this
+    /// driver as the sink.
+    fn request(&self) -> Result<usize, ErrorCode> {
+        match self.state.get() {
+            State::ScalarMul(Phase::Load(0)) => self.ecc_client.map(|c| c.read_scalar(self)),
+            State::ScalarMul(Phase::Load(_))
+            | State::PointAddition(Phase::Load(0))
+            | State::VerifyPoint(Phase::Load(_)) => self.ecc_client.map(|c| c.read_point(self)),
+            State::PointAddition(Phase::Load(_)) => {
+                self.ecc_client.map(|c| c.read_second_point(self))
+            }
+            State::ScalarMul(Phase::Deliver) | State::PointAddition(Phase::Deliver) => {
+                self.ecc_client.map(|c| c.write_point(self))
+            }
+
+            State::Math(_, Phase::Load(0)) => self.math_client.map(|c| c.read_modulus(self)),
+            State::Math(_, Phase::Load(1)) => self.math_client.map(|c| c.read_number(self)),
+            State::Math(_, Phase::Load(_)) => self.math_client.map(|c| c.read_second_number(self)),
+            State::Math(_, Phase::Deliver) => self.math_client.map(|c| c.write_number(self)),
+
+            _ => None,
+        }
+        .unwrap_or(Err(ErrorCode::FAIL))
     }
 
-    /// Ends the current math operation with exactly one completion callback.
+    /// Moves the current state's input or output between the client and PKA
+    /// RAM. A callback whose count is zero, or differs from what the sink
+    /// moved, aborts with `SIZE`.
+    fn transfer(&self) -> Result<(), ErrorCode> {
+        let Some((slots, len)) = self.state.get().io(self.math_len.get()) else {
+            return Ok(());
+        };
+        let total = slots.len() * len;
+        self.pos.set(0);
+        while self.pos.get() < total {
+            let before = self.pos.get();
+            let n = self.request()?;
+            if n == 0 || n != self.pos.get() - before {
+                return Err(ErrorCode::SIZE);
+            }
+        }
+        Ok(())
+    }
+
+    /// RAM word holding byte `at` of the `len`-byte numbers in `slots`, and
+    /// the range of that word's big-endian bytes from that byte to the end of
+    /// the word. The stream walks a word from its most significant byte
+    /// down, and a number ends on a word's least significant byte.
+    fn word_at(&self, slots: &[usize], len: usize, at: usize) -> (&ReadWrite<u32>, Range<usize>) {
+        let sig = len - 1 - at % len;
+        (
+            &self.registers.ram[slots[at / len] + sig / 4],
+            3 - sig % 4..4,
+        )
+    }
+
+    /// Sink `read`: copies a prefix of `data` into the input being loaded.
+    fn sink_read<B: ReadByte>(&self, data: &[B]) -> usize {
+        let (Some(Phase::Load(_)), Some((slots, len))) = (
+            self.state.get().phase(),
+            self.state.get().io(self.math_len.get()),
+        ) else {
+            return 0;
+        };
+        let pos = self.pos.get();
+        let n = data.len().min(slots.len() * len - pos);
+        let mut done = 0;
+        while done < n {
+            let (word, bytes) = self.word_at(slots, len, pos + done);
+            let run = bytes.len().min(n - done);
+            let mut be = word.get().to_be_bytes();
+            B::copy_into(
+                &data[done..done + run],
+                &mut be[bytes.start..bytes.start + run],
+            );
+            word.set(u32::from_be_bytes(be));
+            done += run;
+        }
+        self.pos.set(pos + n);
+        n
+    }
+
+    /// Sink `write`: fills a prefix of `dest` from the result being delivered.
+    fn sink_write<D: WriteByte>(&self, dest: &[D]) -> usize {
+        let (Some(Phase::Deliver), Some((slots, len))) = (
+            self.state.get().phase(),
+            self.state.get().io(self.math_len.get()),
+        ) else {
+            return 0;
+        };
+        let pos = self.pos.get();
+        let n = dest.len().min(slots.len() * len - pos);
+        let mut done = 0;
+        while done < n {
+            let (word, bytes) = self.word_at(slots, len, pos + done);
+            let run = bytes.len().min(n - done);
+            let be = word.get().to_be_bytes();
+            D::copy_from(&dest[done..done + run], &be[bytes.start..bytes.start + run]);
+            done += run;
+        }
+        self.pos.set(pos + n);
+        n
+    }
+
+    // ---- Operation flow -------------------------------------------------------
+
+    /// Drives the current operation forward from its current state: loads
+    /// inputs until the next hardware pass starts, or delivers the result and
+    /// finishes.
+    fn step(&self) {
+        loop {
+            let state = self.state.get();
+            let Some(phase) = state.phase() else {
+                return;
+            };
+            match phase {
+                Phase::Load(_) => {
+                    // The sink only replaces the bytes the client sends, so
+                    // clear the slots first: an earlier pass may have left a
+                    // value there, and a Montgomery result is not always
+                    // fully reduced, so its bits can reach past the new
+                    // number's last byte.
+                    if let Some((slots, len)) = state.io(self.math_len.get()) {
+                        for &slot in slots {
+                            self.clear_operand(slot, len);
+                        }
+                    }
+                    if let Err(e) = self.transfer() {
+                        return self.finish(Err(e));
+                    }
+                    if let State::Math(_, Phase::Load(0)) = state {
+                        if let Err(e) = self.set_modulus_bits() {
+                            return self.finish(Err(e));
+                        }
+                    }
+                    self.state.set(state.next());
+                }
+                Phase::Run(_) => {
+                    match self.prepare_pass() {
+                        Ok(mode) => self.start_operation(mode),
+                        Err(e) => self.finish(Err(e)),
+                    }
+                    return;
+                }
+                Phase::Deliver => {
+                    let result = if let State::VerifyPoint(_) = state {
+                        if self.registers.ram[FPCHECK_RESULT_IDX].get() == ECC_RESULT_OK {
+                            Ok(())
+                        } else {
+                            Err(ErrorCode::INVAL)
+                        }
+                    } else {
+                        self.transfer()
+                    };
+                    return self.finish(result);
+                }
+            }
+        }
+    }
+
+    /// Gives the PKA the bit length of the math modulus just loaded, as its
+    /// operand length.
     ///
-    /// PKA RAM is wiped first: operands and intermediates may be secret.
-    fn math_done(&self, result: Result<(), ErrorCode>) {
+    /// The length is m's real bit length, not `math_len * 8`: the Montgomery
+    /// parameter computation does not finish when the modulus has leading zero
+    /// bits. A zero modulus has no usable length and is rejected with `INVAL`.
+    fn set_modulus_bits(&self) -> Result<(), ErrorCode> {
+        let Some((slots, len)) = self.state.get().io(self.math_len.get()) else {
+            return Err(ErrorCode::FAIL);
+        };
+        let mut bits = 0;
+        for (i, word) in self.registers.ram[slots[0]..slots[0] + len.div_ceil(4)]
+            .iter()
+            .enumerate()
+        {
+            let value = word.get();
+            if value != 0 {
+                bits = 32 * i as u32 + 32 - value.leading_zeros();
+            }
+        }
+        if bits == 0 {
+            return Err(ErrorCode::INVAL);
+        }
+        self.set_len(OPERAND_LEN_BITS_IDX, bits);
+        Ok(())
+    }
+
+    /// Readies PKA RAM for the current hardware pass and returns its mode.
+    fn prepare_pass(&self) -> Result<FieldValue<u32, CR::Register>, ErrorCode> {
+        Ok(match self.state.get() {
+            State::ScalarMul(_) => CR::MODE::MontgomeryECC,
+            State::VerifyPoint(_) => CR::MODE::FpCheck,
+            State::PointAddition(Phase::Run(0)) => {
+                // Both inputs are affine; the PKA adds projective points with Z = 1.
+                let mut z_coord = [0u8; P];
+                z_coord[P - 1] = 1;
+                self.write_slice(ECC_ADD_PT1_Z_IDX, &z_coord);
+                self.write_slice(ECC_ADD_PT2_Z_IDX, &z_coord);
+                CR::MODE::ECCCompleteAddition
+            }
+            State::PointAddition(Phase::Run(1)) => CR::MODE::ECCProjectiveToAffine,
+            State::PointAddition(Phase::Run(2)) => {
+                self.feed_affine_to_projective();
+                CR::MODE::ECCProjectiveToAffine
+            }
+            State::PointAddition(_) => {
+                // Pass 3 yields y; keep the x from pass 2 for delivery.
+                self.ecc_x.set(self.feed_affine_to_projective());
+                CR::MODE::ECCProjectiveToAffine
+            }
+
+            State::Math(SupportedOp::Addition, _) => CR::MODE::ModularAddition,
+            State::Math(SupportedOp::Subtraction, _) => CR::MODE::ModularSubstraction,
+            State::Math(SupportedOp::Inverse, _) => {
+                // 0 has no inverse, and the PKA never finishes inverting it.
+                let words = self.math_len.get().div_ceil(4);
+                let operand = &self.registers.ram[ARITH_OP1_IDX..ARITH_OP1_IDX + words];
+                if operand.iter().all(|word| word.get() == 0) {
+                    return Err(ErrorCode::INVAL);
+                }
+                CR::MODE::ModularInversion
+            }
+            State::Math(SupportedOp::Modulus, _) => {
+                self.set_len(EXP_LEN_BITS_IDX, (self.math_len.get() as u32) * 8);
+                CR::MODE::ModularReduction
+            }
+            State::Math(SupportedOp::Multiplication, Phase::Run(0)) => {
+                // Montgomery arithmetic only works with an odd modulus. The
+                // least significant byte is in the lowest bits of the first word.
+                if self.registers.ram[MODULUS_IDX].get() & 1 == 0 {
+                    return Err(ErrorCode::INVAL);
+                }
+                CR::MODE::MontgomeryOnly
+            }
+            State::Math(SupportedOp::Multiplication, Phase::Run(1)) => {
+                // R^2 mod m becomes the first operand, next to A.
+                self.copy_operand(MONT_R2_OUT_IDX, ARITH_OP1_IDX);
+                CR::MODE::MontgomeryMultiplication
+            }
+            State::Math(SupportedOp::Multiplication, _) => {
+                // A*R becomes the second operand, next to B.
+                self.copy_operand(ARITH_RESULT_IDX, ARITH_OP2_IDX);
+                CR::MODE::MontgomeryMultiplication
+            }
+
+            State::Idle | State::Rsa => return Err(ErrorCode::FAIL),
+        })
+    }
+
+    /// Ends the current ECC or math operation with exactly one completion
+    /// callback.
+    ///
+    /// PKA RAM is wiped first: it may hold secrets. The state is freed before
+    /// the callback, so a new operation can start from there.
+    fn finish(&self, result: Result<(), ErrorCode>) {
+        let state = self.state.get();
         self.clear_ram();
         self.state.set(State::Idle);
-        self.math_client
-            .map(|client| client.computation_completed(result));
+        if let State::Math(..) = state {
+            self.math_client
+                .map(|client| client.computation_completed(result));
+        } else {
+            self.ecc_client.map(|client| client.operation_done(result));
+        }
     }
 
     pub fn handle_interrupt(&self) {
@@ -540,10 +628,6 @@ impl<'a> Pka<'a> {
         // reports end of operation.
         let success = ended && !error;
 
-        // In every arm that delivers a result, the state stays busy until
-        // `ecc_done`/`math_done`, so a client that starts a new operation from
-        // a data callback gets BUSY. The state is freed before the completion
-        // callback, so a new operation can start from there.
         match self.state.get() {
             State::Idle => {}
 
@@ -567,103 +651,17 @@ impl<'a> Pka<'a> {
                 });
             }
 
-            State::ScalarMul => {
-                let result = if success {
-                    self.deliver_point()
-                } else {
-                    Err(ErrorCode::FAIL)
-                };
-                self.ecc_done(result);
-            }
+            _ if !success => self.finish(Err(ErrorCode::FAIL)),
 
-            State::PointAddition => {
-                if !success {
-                    self.ecc_done(Err(ErrorCode::FAIL));
-                    return;
-                }
-                self.state.set(State::ProjToAffinePass1);
-                self.start_projective_to_affine();
-            }
-
-            State::ProjToAffinePass1 => {
-                if !success {
-                    self.ecc_done(Err(ErrorCode::FAIL));
-                    return;
-                }
-                self.state.set(State::ProjToAffinePass2);
-                self.feed_affine_to_projective();
-                self.start_projective_to_affine();
-            }
-
-            State::ProjToAffinePass2 => {
-                if !success {
-                    self.ecc_done(Err(ErrorCode::FAIL));
-                    return;
-                }
-                self.state.set(State::ProjToAffinePass3);
-                let (x_out, _) = self.feed_affine_to_projective();
-                self.ecc_x.set(x_out);
-                self.start_projective_to_affine();
-            }
-
-            State::ProjToAffinePass3 => {
-                let result = if success {
-                    // Pass 3 yields y; put back the x kept from pass 2 so the
-                    // point streams from `ECC_OUT_X || ECC_OUT_Y`.
+            state => {
+                let next = state.next();
+                if next == State::PointAddition(Phase::Deliver) {
+                    // Pass 3 yielded y; put back the x kept from pass 2 so the
+                    // point is delivered from `ECC_OUT_X || ECC_OUT_Y`.
                     self.write_slice(ECC_OUT_X_IDX, &self.ecc_x.get());
-                    self.deliver_point()
-                } else {
-                    Err(ErrorCode::FAIL)
-                };
-                self.ecc_done(result);
-            }
-
-            State::VerifyPoint => {
-                let result = if !success {
-                    Err(ErrorCode::FAIL)
-                } else if self.registers.ram[FPCHECK_RESULT_IDX].get() == ECC_RESULT_OK {
-                    Ok(())
-                } else {
-                    Err(ErrorCode::INVAL)
-                };
-                self.ecc_done(result);
-            }
-
-            State::MathAddition
-            | State::MathSubtraction
-            | State::MathModulus
-            | State::MathInvert
-            | State::MathComputeAB => {
-                let result = if success {
-                    self.deliver_result()
-                } else {
-                    Err(ErrorCode::FAIL)
-                };
-                self.math_done(result);
-            }
-
-            State::MathComputeR2 => {
-                if !success {
-                    self.math_done(Err(ErrorCode::FAIL));
-                    return;
                 }
-                // R^2 mod n becomes the first operand; the client's A the second.
-                self.copy_operand(MONT_R2_OUT_IDX, ARITH_OP1_IDX);
-                let loaded = self.load_operand(ARITH_OP2_IDX, Transfer::First);
-                self.state.set(State::MathComputeAR);
-                self.start_or_abort(loaded, CR::MODE::MontgomeryMultiplication, Self::math_done);
-            }
-
-            State::MathComputeAR => {
-                if !success {
-                    self.math_done(Err(ErrorCode::FAIL));
-                    return;
-                }
-                // A*R becomes the second operand; the client's B the first.
-                self.copy_operand(ARITH_RESULT_IDX, ARITH_OP2_IDX);
-                let loaded = self.load_operand(ARITH_OP1_IDX, Transfer::Second);
-                self.state.set(State::MathComputeAB);
-                self.start_or_abort(loaded, CR::MODE::MontgomeryMultiplication, Self::math_done);
+                self.state.set(next);
+                self.step();
             }
         }
     }
@@ -740,25 +738,25 @@ impl<'a> RsaCryptoBase<'a> for Pka<'a> {
 
 impl EccSink for Pka<'_> {
     fn read<B: ReadByte>(&self, data: &[B]) -> usize {
-        self.absorb_input(data)
+        self.sink_read(data)
     }
 
-    fn write<D: WriteBytes>(&self, dest: D) -> usize {
-        self.squeeze_output(dest)
+    fn write<D: WriteByte>(&self, dest: &[D]) -> usize {
+        self.sink_write(dest)
     }
 }
 
 impl MathSink for Pka<'_> {
     fn read<B: ReadByte>(&self, data: &[B]) -> usize {
-        self.absorb_input(data)
+        self.sink_read(data)
     }
 
-    fn write<D: WriteBytes>(&self, dest: D) -> usize {
-        self.squeeze_output(dest)
+    fn write<D: WriteByte>(&self, dest: &[D]) -> usize {
+        self.sink_write(dest)
     }
 }
 
-impl<'a> EccCrypto<'a, P_256_P_SIZE, NistP256Constants> for Pka<'a> {
+impl<'a> EccCrypto<'a, P, NistP256Constants> for Pka<'a> {
     type Sink = Self;
 
     fn set_client(&self, client: &'a P256Client<'a>) {
@@ -766,17 +764,17 @@ impl<'a> EccCrypto<'a, P_256_P_SIZE, NistP256Constants> for Pka<'a> {
     }
 
     fn point_addition(&self) -> Result<(), ErrorCode> {
-        self.ecc_start(State::PointAddition)
+        self.ecc_start(State::PointAddition(Phase::Load(0)))
     }
 
     fn scalar_multiplication(&self) -> Result<(), ErrorCode> {
-        self.ecc_start(State::ScalarMul)
+        self.ecc_start(State::ScalarMul(Phase::Load(0)))
     }
 }
 
-impl<'a> VerifyEccPoint<'a, P_256_P_SIZE, NistP256Constants> for Pka<'a> {
+impl<'a> VerifyEccPoint<'a, P, NistP256Constants> for Pka<'a> {
     fn verify_point(&self) -> Result<(), ErrorCode> {
-        self.ecc_start(State::VerifyPoint)
+        self.ecc_start(State::VerifyPoint(Phase::Load(0)))
     }
 }
 
@@ -799,17 +797,8 @@ impl<'a> ModularArithmetic<'a, SupportedOp> for Pka<'a> {
             return Err(ErrorCode::SIZE);
         }
         self.enable_peripheral()?;
-
-        let state = match operation {
-            SupportedOp::Addition => State::MathAddition,
-            SupportedOp::Subtraction => State::MathSubtraction,
-            SupportedOp::Multiplication => State::MathComputeR2,
-            SupportedOp::Inverse => State::MathInvert,
-            SupportedOp::Modulus => State::MathModulus,
-        };
         self.math_len.set(modulus_len);
-        self.state.set(state);
-        self.set_len(OPERAND_LEN_BITS_IDX, (modulus_len as u32) * 8);
+        self.state.set(State::Math(operation, Phase::Load(0)));
         // Operands are read from the deferred call, never from within this call.
         self.deferred_call.set();
         Ok(())
@@ -818,67 +807,7 @@ impl<'a> ModularArithmetic<'a, SupportedOp> for Pka<'a> {
 
 impl DeferredCallClient for Pka<'_> {
     fn handle_deferred_call(&self) {
-        match self.state.get() {
-            State::ScalarMul => {
-                let loaded = self
-                    .transfer(Transfer::Scalar, &[ECC_MUL_K_IDX], P_256_P_SIZE)
-                    .and_then(|()| {
-                        self.load_point(Transfer::Point, ECC_MUL_IN_X_IDX, ECC_MUL_IN_Y_IDX)
-                    });
-                self.start_or_abort(loaded, CR::MODE::MontgomeryECC, Self::ecc_done);
-            }
-            State::PointAddition => {
-                // Both inputs are affine; the PKA adds projective points with Z = 1.
-                let mut z_coord = [0u8; P_256_P_SIZE];
-                z_coord[P_256_P_SIZE - 1] = 1;
-                let loaded = self
-                    .load_point(Transfer::Point, ECC_ADD_PT1_X_IDX, ECC_ADD_PT1_Y_IDX)
-                    .and_then(|()| {
-                        self.load_point(Transfer::SecondPoint, ECC_ADD_PT2_X_IDX, ECC_ADD_PT2_Y_IDX)
-                    });
-                self.write_slice(ECC_ADD_PT1_Z_IDX, &z_coord);
-                self.write_slice(ECC_ADD_PT2_Z_IDX, &z_coord);
-                self.start_or_abort(loaded, CR::MODE::ECCCompleteAddition, Self::ecc_done);
-            }
-            State::VerifyPoint => {
-                let loaded = self.load_point(Transfer::Point, FPCHECK_X_IDX, FPCHECK_Y_IDX);
-                self.start_or_abort(loaded, CR::MODE::FpCheck, Self::ecc_done);
-            }
-            State::MathAddition | State::MathSubtraction => {
-                // Modular addition and subtraction share one RAM layout.
-                let mode = if self.state.get() == State::MathAddition {
-                    CR::MODE::ModularAddition
-                } else {
-                    CR::MODE::ModularSubstraction
-                };
-                let loaded = self
-                    .load_operand(MODULUS_IDX, Transfer::Modulus)
-                    .and_then(|()| self.load_operand(ARITH_OP1_IDX, Transfer::First))
-                    .and_then(|()| self.load_operand(ARITH_OP2_IDX, Transfer::Second));
-                self.start_or_abort(loaded, mode, Self::math_done);
-            }
-            State::MathInvert => {
-                let loaded = self
-                    .load_operand(INV_RED_MODULUS_IDX, Transfer::Modulus)
-                    .and_then(|()| self.load_operand(ARITH_OP1_IDX, Transfer::First));
-                self.start_or_abort(loaded, CR::MODE::ModularInversion, Self::math_done);
-            }
-            State::MathComputeR2 => {
-                // Montgomery arithmetic only works with an odd modulus.
-                let loaded = self
-                    .load_operand(MODULUS_IDX, Transfer::Modulus)
-                    .and_then(|()| self.check_odd_modulus());
-                self.start_or_abort(loaded, CR::MODE::MontgomeryOnly, Self::math_done);
-            }
-            State::MathModulus => {
-                self.set_len(EXP_LEN_BITS_IDX, (self.math_len.get() as u32) * 8);
-                let loaded = self
-                    .load_operand(INV_RED_MODULUS_IDX, Transfer::Modulus)
-                    .and_then(|()| self.load_operand(ARITH_OP1_IDX, Transfer::First));
-                self.start_or_abort(loaded, CR::MODE::ModularReduction, Self::math_done);
-            }
-            _ => {}
-        }
+        self.step();
     }
 
     fn register(&'static self) {

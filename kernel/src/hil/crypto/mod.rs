@@ -77,10 +77,14 @@
 //! }
 //! ```
 
+use core::cell::Cell;
+
 use crate::processbuffer::ReadableProcessByte;
 
 pub mod digest;
+pub mod ecc;
 pub mod hmac;
+pub mod modular_arithmetic;
 
 /// A byte that can be read by value from kernel or process memory.
 ///
@@ -124,5 +128,35 @@ impl ReadByte for ReadableProcessByte {
     #[inline(always)]
     fn read_byte(&self) -> u8 {
         self.get()
+    }
+}
+
+/// A byte that can be written by value to kernel or process memory.
+///
+/// The output counterpart of [`ReadByte`]: lets the same code write results
+/// into a kernel buffer (`[Cell<u8>]`) or a process buffer.
+pub trait WriteByte {
+    /// Set this byte to `byte`.
+    fn write_byte(&self, byte: u8);
+
+    /// Copy bytes from the start of `src` to the start of `dst`.
+    ///
+    /// Copies as many bytes as fit in the shorter slice. Any remaining bytes
+    /// in `dst` are left unchanged.
+    #[inline]
+    fn copy_from(dst: &[Self], src: &[u8])
+    where
+        Self: Sized,
+    {
+        for (d, &s) in dst.iter().zip(src) {
+            d.write_byte(s);
+        }
+    }
+}
+
+impl WriteByte for Cell<u8> {
+    #[inline(always)]
+    fn write_byte(&self, byte: u8) {
+        self.set(byte);
     }
 }

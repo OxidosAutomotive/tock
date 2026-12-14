@@ -20,12 +20,12 @@
 
 use crate::ErrorCode;
 use crate::hil::crypto::ecc::ecc_constants::Curve;
-use crate::processbuffer::{ReadByte, WriteBytes};
+use crate::hil::crypto::{ReadByte, WriteByte};
 
 pub trait EccSink {
     fn read<B: ReadByte>(&self, data: &[B]) -> usize;
 
-    fn write<D: WriteBytes>(&self, dest: D) -> usize;
+    fn write<D: WriteByte>(&self, dest: &[D]) -> usize;
 }
 
 /// Client callbacks for [`EccCrypto`] and [`VerifyEccPoint`] operations.

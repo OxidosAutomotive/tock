@@ -18,16 +18,21 @@
 //! | Modulo         | `a`      | `a mod m`         |
 //!
 //! Results are fully reduced. Except for modulo, operands must be less than
-//! `m`. Drivers report a missing inverse, or a modulus they cannot use (for
-//! example an even one for multiplication), with [`ErrorCode::INVAL`].
+//! `m`. Drivers report a modulus they cannot use (for example an even one for
+//! multiplication) with [`ErrorCode::INVAL`].
+//!
+//! The inverse exists only if `a` and `m` are coprime (`gcd(a, m) = 1`).
+//! Clients must ensure this: drivers need not detect a missing inverse, and
+//! the result is then unspecified. Drivers do report `a = 0` with
+//! [`ErrorCode::INVAL`].
 
 use crate::ErrorCode;
-use crate::processbuffer::{ReadByte, WriteBytes};
+use crate::hil::crypto::{ReadByte, WriteByte};
 
 pub trait MathSink {
     fn read<B: ReadByte>(&self, data: &[B]) -> usize;
 
-    fn write<D: WriteBytes>(&self, dest: D) -> usize;
+    fn write<D: WriteByte>(&self, dest: &[D]) -> usize;
 }
 
 /// Constructor for the addition operation of a driver-defined operation type.
