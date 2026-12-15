@@ -14,8 +14,8 @@ use crate::hash::utils::{DataType, HashClient, Leftover, State, TransferMode};
 use cortexm33::dma_fence::CortexMDmaFence;
 use kernel::ErrorCode;
 use kernel::deferred_call::{DeferredCall, DeferredCallClient};
+use kernel::hil::crypto::ReadByte;
 use kernel::hil::crypto::digest::{Digest, DigestClient, DigestSink, Md5, Sha1, Sha224, Sha256};
-use kernel::processbuffer::ReadByte;
 use kernel::utilities::StaticRef;
 use kernel::utilities::cells::{MapCell, OptionalCell};
 use kernel::utilities::dma_slice::DmaSubSliceMut;
@@ -293,10 +293,6 @@ impl Hash<'_> {
         }
         output
     }
-
-    /// Load data into the accelerator.
-    ///
-    /// Handles both DMA and Direct Stream operations.
 
     /// Write data using CPU.
     ///

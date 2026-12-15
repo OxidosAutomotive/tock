@@ -4,7 +4,7 @@
 
 //! Interfaces for message digest algorithms performing calculations in one run.
 
-use crate::{ErrorCode, hil::crypto::digest::DigestAlgorithm, processbuffer::ReadByte};
+use crate::{ErrorCode, hil::crypto::ReadByte, hil::crypto::digest::DigestAlgorithm};
 
 pub trait DigestSink {
     fn absorb<B: ReadByte>(&self, data: &[B]) -> usize;

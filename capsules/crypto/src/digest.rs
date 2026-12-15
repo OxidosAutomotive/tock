@@ -27,12 +27,13 @@ use capsules_core::driver_mutex::{
 };
 use kernel::errorcode::into_statuscode;
 use kernel::grant::{AllowRoCount, AllowRwCount, Grant, UpcallCount};
+use kernel::hil::crypto::ReadByte;
 use kernel::hil::crypto::digest::{Digest, DigestClient, DigestSink};
 use kernel::hil::crypto::digest::{
     DigestAlgorithm, Md5, Sha1, Sha3_224, Sha3_256, Sha3_384, Sha3_512, Sha224, Sha256, Sha384,
     Sha512, Sha512_224, Sha512_256, Sm3,
 };
-use kernel::processbuffer::{ReadByte, ReadableProcessBuffer, WriteableProcessBuffer};
+use kernel::processbuffer::{ReadableProcessBuffer, WriteableProcessBuffer};
 use kernel::syscall::{CommandReturn, SyscallDriver};
 use kernel::utilities::cells::{MapCell, OptionalCell};
 use kernel::{ErrorCode, ProcessId};
@@ -105,7 +106,7 @@ pub enum UnavailableDigest {}
 
 impl DigestSink for UnavailableDigest {
     fn absorb<B: ReadByte>(&self, _data: &[B]) -> usize {
-        match *self {}
+        0
     }
 }
 

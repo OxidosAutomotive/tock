@@ -35,7 +35,9 @@ use kernel::hil::crypto::digest::{
     Sha512_224, Sha512_256, Sm3,
 };
 
-/// Allocate a digest capsule, naming only configured driver types in algorithm
+/// Allocate a digest capsule.
+///
+/// Name only configured driver types in algorithm
 /// order (md5, sha1, sha224, sha256, sha384, sha512_224, sha512_256, sha512,
 /// sha3_224, sha3_256, sha3_384, sha3_512, sm3), each followed by a comma.
 #[macro_export]
