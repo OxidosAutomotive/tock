@@ -5,3 +5,4 @@
 //! Components for cryptographic capsules.
 
 pub mod digest;
+pub mod hmac;
