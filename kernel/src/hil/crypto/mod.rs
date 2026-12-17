@@ -80,6 +80,7 @@
 use crate::processbuffer::ReadableProcessByte;
 
 pub mod digest;
+pub mod hmac;
 
 /// A byte that can be read by value from kernel or process memory.
 ///
